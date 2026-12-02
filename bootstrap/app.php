@@ -16,21 +16,21 @@ return Application::configure(basePath: dirname(__DIR__))
         health: '/up',
     )
     ->withMiddleware(function (Middleware $middleware): void {
-    $middleware->alias([
-        'pemilik' => \App\Http\Middleware\PemilikMiddleware::class,
-        'api.contract' => \App\Http\Middleware\ApiContractMiddleware::class,
-    ]);
+        $middleware->alias([
+            'pemilik' => \App\Http\Middleware\PemilikMiddleware::class,
+            'api.contract' => \App\Http\Middleware\ApiContractMiddleware::class,
+        ]);
 
-    $middleware->trustProxies(
-        at: '*',
-        headers: Request::HEADER_X_FORWARDED_FOR |
-            Request::HEADER_X_FORWARDED_HOST |
-            Request::HEADER_X_FORWARDED_PORT |
-            Request::HEADER_X_FORWARDED_PROTO
-    );
-})
+        // Memastikan Laravel mengenali proxy HTTPS dari Railway
+        $middleware->trustProxies(
+            at: '*',
+            headers: Request::HEADER_X_FORWARDED_FOR |
+                Request::HEADER_X_FORWARDED_HOST |
+                Request::HEADER_X_FORWARDED_PORT |
+                Request::HEADER_X_FORWARDED_PROTO
+        );
+    })
     ->withExceptions(function (Exceptions $exceptions): void {
-
         $exceptions->render(function (ValidationException $e, Request $request) {
             if (!$request->is('api/*')) {
                 return null;
