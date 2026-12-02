@@ -3,6 +3,19 @@
 use Illuminate\Support\Str;
 use Pdo\Mysql;
 
+$sslCa = env('MYSQL_ATTR_SSL_CA');
+$resolvedCa = null;
+
+if (!empty($sslCa)) {
+    $candidate = (str_starts_with($sslCa, '/') || preg_match('/^[A-Za-z]:[\\\\\/]/', $sslCa))
+        ? $sslCa
+        : base_path($sslCa);
+
+    if (file_exists($candidate)) {
+        $resolvedCa = $candidate;
+    }
+}
+
 return [
 
     /*
@@ -60,8 +73,12 @@ return [
             'strict' => true,
             'engine' => null,
             'options' => extension_loaded('pdo_mysql') ? array_filter([
-                (PHP_VERSION_ID >= 80500 ? Mysql::ATTR_SSL_CA : PDO::MYSQL_ATTR_SSL_CA) => env('MYSQL_ATTR_SSL_CA'),
-            ]) : [],
+                PDO::MYSQL_ATTR_SSL_CA => $resolvedCa,
+                PDO::MYSQL_ATTR_SSL_VERIFY_SERVER_CERT => filter_var(env('MYSQL_ATTR_SSL_VERIFY_SERVER_CERT', false), FILTER_VALIDATE_BOOLEAN),
+            ], fn ($v) => !is_null($v)) : [],'options' => extension_loaded('pdo_mysql') ? array_filter([
+                PDO::MYSQL_ATTR_SSL_CA => $resolvedCa,
+                PDO::MYSQL_ATTR_SSL_VERIFY_SERVER_CERT => filter_var(env('MYSQL_ATTR_SSL_VERIFY_SERVER_CERT', false), FILTER_VALIDATE_BOOLEAN),
+            ], fn ($v) => !is_null($v)) : [],
         ],
 
         'mariadb' => [
