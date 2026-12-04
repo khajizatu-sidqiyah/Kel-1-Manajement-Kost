@@ -79,10 +79,10 @@ if (loginForm) {
       } else {
         btnSubmit.disabled = false;
         let errorMsg = "Email atau kata sandi tidak sesuai.";
-        if (data.error && data.error.message) {
-          errorMsg = data.error.message;
-        } else if (data.message) {
+        if (data.message) {
           errorMsg = data.message;
+        } else if (data.error && data.error.message) {
+          errorMsg = data.error.message;
         }
         showLoginError({ message: errorMsg });
       }
@@ -92,3 +92,55 @@ if (loginForm) {
     }
   });
 }
+
+/* ---- Pesan "wajib diisi" (ganti gelembung bawaan browser) ---- */
+document.addEventListener('DOMContentLoaded', function () {
+    var btn = document.getElementById('btn-submit');
+    var form = btn && btn.form;
+    if (!form) return;
+
+    form.noValidate = true; // matikan gelembung "Please fill out this field."
+
+    function labelOf(field) {
+        var l = field.querySelector('label');
+        return l ? l.textContent.replace('*', '').replace(/\s+/g, ' ').trim() : 'Kolom ini';
+    }
+    function clearError(field) {
+        field.classList.remove('has-error');
+        var m = field.querySelector('.field-msg');
+        if (m) m.remove();
+    }
+    function showError(field) {
+        clearError(field);
+        field.classList.add('has-error');
+        var msg = document.createElement('p');
+        msg.className = 'field-msg';
+        msg.setAttribute('role', 'alert');
+        msg.textContent = labelOf(field) + ' wajib diisi.';
+        field.appendChild(msg);
+    }
+
+    form.addEventListener('submit', function (e) {
+        var firstEmpty = null;
+        form.querySelectorAll('.field').forEach(function (field) {
+            var input = field.querySelector('input[required]');
+            if (!input) return;
+            if (input.value.trim() === '') {
+                showError(field);
+                if (!firstEmpty) firstEmpty = input;
+            } else {
+                clearError(field);
+            }
+        });
+        if (firstEmpty) {
+            e.preventDefault();
+            e.stopImmediatePropagation(); // cegah kode login lain lanjut kirim data
+            firstEmpty.focus();
+        }
+    }, true);
+
+    form.addEventListener('input', function (e) {
+        var field = e.target.closest && e.target.closest('.field');
+        if (field && e.target.value.trim() !== '') clearError(field);
+    });
+});
