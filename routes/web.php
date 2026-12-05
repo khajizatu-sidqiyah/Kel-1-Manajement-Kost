@@ -109,6 +109,12 @@ Route::middleware(['auth', 'penghuni'])->group(function () {
 });
 
 
+// Halaman Komplain & Kerusakan (masih dalam pengembangan, hanya menampilkan popup)
+Route::get('/komplain', function () {
+    return view('komplain');
+})->name('komplain');
+
+
 /*
 |--------------------------------------------------------------------------
 | Logout

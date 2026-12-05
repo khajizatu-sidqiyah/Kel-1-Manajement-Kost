@@ -203,8 +203,8 @@
   const PERIODE_BE = { "6_bulan": "6_bulan_lalu" };
   function filterBE(tab) {
     return tab === "tagihan"
-      ? { status_tagihan: STATUS_BE[applied.status] || applied.status, skema_sewa: applied.skema, lantai: applied.lantai }
-      : { periode: PERIODE_BE[applied.periode] || applied.periode, skema_sewa: applied.skema, lantai: applied.lantai };
+      ? { status_tagihan: STATUS_BE[applied.status] || applied.status, skema_sewa: applied.skema }
+      : { periode: PERIODE_BE[applied.periode] || applied.periode, skema_sewa: applied.skema };
   }
 
   // Muat daftar tab aktif dari BE sesuai filter. Tanpa filter, pakai data lengkap yang sudah ada.
@@ -312,7 +312,9 @@
   // Status, skema, lantai, dan periode disaring BE (lihat filterBE). Pencarian belum ada di BE: disaring di browser.
   function filtered() {
     const q = $("pb-q").value.trim().toLowerCase();
-    const list = state.tab === "tagihan" ? data.tagihan : data.riwayat;
+    let list = state.tab === "tagihan" ? data.tagihan : data.riwayat;
+    if (applied.lantai) list = list.filter((i) => String(lantaiOf(i.no)) === applied.lantai);
+    if (applied.skema) list = list.filter((i) => i.skema === applied.skema);
     if (!q) return list;
     return list.filter((i) => i.nama.toLowerCase().includes(q) || String(i.no).toLowerCase().includes(q) || fmtNo(i.no).includes(q));
   }
