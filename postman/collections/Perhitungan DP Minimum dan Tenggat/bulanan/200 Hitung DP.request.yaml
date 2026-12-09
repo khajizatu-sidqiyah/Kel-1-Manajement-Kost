@@ -4,7 +4,7 @@ method: POST
 headers:
   Accept: application/json
   Content-Type: application/json
-  Authorization: Bearer 1|SGm785QgdMEnT3KPMYjM3R23IeYcfKBcRVclSGqG947e0637
+  Authorization: Bearer 50|lxkLP4OoXMixE0yzhaSWJ4ibX2MqMSQRR1V6017L89c39ad3
 body:
   type: json
   content: "{\r
@@ -25,7 +25,7 @@ body:
 auth:
   type: bearer
   credentials:
-    token: 1|SGm785QgdMEnT3KPMYjM3R23IeYcfKBcRVclSGqG947e0637
+    token: 50|lxkLP4OoXMixE0yzhaSWJ4ibX2MqMSQRR1V6017L89c39ad3
 scripts:
   - type: afterResponse
     code: "pm.test(\"Status response berhasil\", function () {\r

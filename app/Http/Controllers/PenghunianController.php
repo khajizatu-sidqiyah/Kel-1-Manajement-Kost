@@ -37,16 +37,14 @@ class PenghunianController extends Controller
             ->limit(1);
 
         $query = Penghunian::query()
-            ->select('penghunian.*')
-            ->selectSub($dpAktifSubquery, 'kamar_sudah_ada_dp')
-            ->withSum([
-                'pembayaranTerverifikasi as pembayaran_terverifikasi_sum_jumlah'
-            ], 'jumlah')
-            ->with([
-                'kamar',
-                'penghuni',
-                'pembayaran',
-            ]);
+    ->select('penghunian.*')
+    ->withSum([
+        'pembayaranTerverifikasi as pembayaran_terverifikasi_sum_jumlah'
+    ], 'jumlah')
+    ->with([
+        'kamar:id_kamar,no_kamar,lantai,harga,status',
+        'penghuni:id_penghuni,nama_penghuni,no_telepon',
+    ]);
 
         // FILTER SKEMA SEWA (MULTIPLE SELECT)
         if ($request->filled('skema')) {
