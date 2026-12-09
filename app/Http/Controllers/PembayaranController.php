@@ -3,2043 +3,942 @@
 namespace App\Http\Controllers;
 
 use App\Models\Kamar;
-use App\Models\Pembayaran;
+use App\Models\Penghuni;
 use App\Models\Penghunian;
-use App\Services\TenggatSewaService;
-use App\Models\AlokasiPembayaran;
+use App\Models\Pembayaran;
+use App\Services\TagihanService;
+use App\Models\PengaturanSewa;
 use Carbon\Carbon;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\Rule;
-use App\Models\Tagihan;
-use App\Services\TagihanService;
-use Illuminate\Support\Collection;
 
-class PembayaranController extends Controller
+class PenghunianController extends Controller
 {
-    private function paginateCollection($rows, Request $request, string $label)
-{
-    $showAll = $request->boolean('tampilkan_semua')
-        || strtolower((string) $request->input('per_page')) === 'all';
-
-    $total = $rows->count();
-
-    if ($showAll) {
-        $data = $rows->values();
-
-        return [
-            'data' => $data,
-            'meta' => [
-                'current_page' => 1,
-                'per_page' => 'all',
-                'total' => $total,
-                'last_page' => 1,
-                'from' => $total > 0 ? 1 : null,
-                'to' => $total > 0 ? $total : null,
-                'show_all' => true,
-            ],
-        ];
-    }
-
-    $perPage = (int) $request->input('per_page', 10);
-    $perPage = max(1, min($perPage, 100));
-
-    $lastPage = max(1, (int) ceil($total / $perPage));
-    $page = max(1, min((int) $request->input('page', 1), $lastPage));
-
-    $data = $rows
-        ->slice(($page - 1) * $perPage, $perPage)
-        ->values();
-
-    $from = $total > 0 ? (($page - 1) * $perPage) + 1 : null;
-    $to = $total > 0 ? min($page * $perPage, $total) : null;
-
-    return [
-        'data' => $data,
-        'meta' => [
-            'current_page' => $page,
-            'per_page' => $perPage,
-            'total' => $total,
-            'last_page' => $lastPage,
-            'from' => $from,
-            'to' => $to,
-            'show_all' => false,
-        ],
-    ];
-}
-
     /**
-    * Pilihan "semua" dan string kosong berarti tidak memakai filter.
-    */
-    private function normalizeFilterValues(Request $request, array $fields): void
+     * Menampilkan seluruh data penghunian dengan dukungan
+     * Multiple Filter, Search, dan Pagination di Backend.
+     */
+        public function index(Request $request)
     {
-        foreach ($fields as $field) {
-            $value = $request->input($field);
+        $dpAktifSubquery = DB::table('pembayaran')
+            ->selectRaw('1')
+            ->where('jenis_pembayaran', 'dp')
+            ->whereIn('id_penghunian', function ($subquery) {
+                $subquery->select('penghunian_aktif.id_penghunian')
+                    ->from('penghunian as penghunian_aktif')
+                    ->whereColumn(
+                        'penghunian_aktif.id_kamar',
+                        'penghunian.id_kamar'
+                    )
+                    ->where('penghunian_aktif.status', 'aktif');
+            })
+            ->limit(1);
 
-            if (
-                is_string($value) &&
-                in_array(strtolower(trim($value)), ['semua', 'all', ''], true)
-            ) {
-                $request->merge([$field => null]);
-        }
-    }
-}
-    /**
-     * Format response error mengikuti API contract.
-     */
-    private function errorResponse(
-        int $httpStatus,
-        string $message,
-        string $status,
-        array $details = []
-    ) {
-        return response()->json([
-            'message' => $message,
-            'error' => [
-                'code' => $httpStatus,
-                'message' => $message,
-                'status' => $status,
-                'details' => $details,
-            ],
-        ], $httpStatus);
-    }
+        $query = Penghunian::query()
+            ->select('penghunian.*')
+            ->selectSub($dpAktifSubquery, 'kamar_sudah_ada_dp')
+            // Tetap hitung total pembayaran terverifikasi dalam satu query agregat.
+            // Ini mencegah query tambahan per baris saat accessor total_terbayar dipakai.
+            ->withSum([
+                'pembayaranTerverifikasi as pembayaran_terverifikasi_sum_jumlah'
+            ], 'jumlah')
+            ->with([
+                'kamar',
+                'penghuni',
+            ]);
 
-    /**
-     * Validasi request.
-     */
-    private function validateRequest(
-        Request $request,
-        array $rules,
-        array $messages = []
-    ) {
-        $validator = Validator::make(
-            $request->all(),
-            $rules,
-            $messages
-        );
-
-        if ($validator->fails()) {
-            return $this->errorResponse(
-                422,
-                'Validasi request gagal.',
-                'VALIDATION_ERROR',
-                $validator->errors()->toArray()
-            );
+        // Riwayat pembayaran yang lengkap hanya dibutuhkan halaman pembayaran.
+        // Halaman lain tidak perlu mengirim seluruh histori transaksi.
+        if ($request->boolean('include_pembayaran')) {
+            $query->with('pembayaran');
         }
 
-        return $validator->validated();
-    }
+        // FILTER SKEMA SEWA (MULTIPLE SELECT)
+        if ($request->filled('skema')) {
+            $skema = (array) $request->skema;
 
-    /**
-     * Menampilkan data pembayaran dengan filter,
-     * pencarian, pagination, dan opsi tampilkan semua.
-     */
-    public function index(Request $request)
-    {
-    $request->validate([
-        'page' => ['sometimes', 'integer', 'min:1'],
-        'per_page' => ['sometimes', 'regex:/^(all|[1-9][0-9]*)$/i'],
-        'tampilkan_semua' => ['sometimes', 'boolean'],
-    ]);
-
-    $query = Pembayaran::with([
-        'penghunian.kamar',
-        'penghunian.penghuni',
-    ]);
-
-
-        // Filter jenis pembayaran.
-        $jenis = $request->input('jenis_pembayaran', []);
-        $jenis = is_array($jenis) ? $jenis : [$jenis];
-        $jenis = array_values(array_filter(
-            $jenis,
-            fn ($value) => $value !== null && $value !== ''
-        ));
-
-        if (!empty($jenis)) {
-            $query->whereIn('jenis_pembayaran', $jenis);
+            $query->whereIn('skema_sewa', $skema);
         }
 
-        // Filter status.
-        $status = $request->input('status', []);
-        $status = is_array($status) ? $status : [$status];
-        $status = array_values(array_filter(
-            $status,
-            fn ($value) => $value !== null && $value !== ''
-        ));
+        // FILTER STATUS PEMBAYARAN (MULTIPLE SELECT)
+        if ($request->filled('status_data')) {
+            $statusData = (array) $request->status_data;
 
-        if (!empty($status)) {
+            $query->whereIn('status_pembayaran', $statusData);
+        }
+
+        // FILTER STATUS PENGHUNIAN (MULTIPLE SELECT)
+        if ($request->filled('status')) {
+            $status = (array) $request->status;
+
             $query->whereIn('status', $status);
         }
 
-        // Filter metode pembayaran.
-        $metode = $request->input('metode_pembayaran', []);
-        $metode = is_array($metode) ? $metode : [$metode];
-        $metode = array_values(array_filter(
-            $metode,
-            fn ($value) => $value !== null && $value !== ''
-        ));
-
-        if (!empty($metode)) {
-            $query->whereIn('metode_pembayaran', $metode);
-        }
-
-        // Pencarian nama penghuni.
-        $keyword = trim((string) $request->input(
-            'q',
-            $request->input('search', '')
-        ));
-
-        if ($keyword !== '') {
-            $query->whereHas(
-                'penghunian.penghuni',
-                function ($q) use ($keyword) {
-                    $q->where(
-                        'nama_penghuni',
-                        'like',
-                        '%' . addcslashes($keyword, '%_\\') . '%'
-                    );
-                }
-            );
-        }
-
-        // Filter rentang tanggal.
-        if ($request->filled('tanggal_mulai')) {
-            $query->whereDate(
-                'tanggal_bayar',
-                '>=',
-                $request->input('tanggal_mulai')
-            );
-        }
-
-        if ($request->filled('tanggal_selesai')) {
-            $query->whereDate(
-                'tanggal_bayar',
-                '<=',
-                $request->input('tanggal_selesai')
-            );
-        }
-
-        $baseQuery = $query
-            ->orderByDesc('tanggal_bayar')
-            ->orderByDesc('created_at');
-
-        $showAll = $request->boolean('tampilkan_semua')
-            || strtolower((string) $request->input('per_page')) === 'all';
-
-        if ($showAll) {
-            $rows = $baseQuery->get();
-            $total = $rows->count();
-
-            $pagination = [
-                'total' => $total,
-                'per_page' => 'all',
-                'current_page' => 1,
-                'last_page' => 1,
-                'from' => $total > 0 ? 1 : null,
-                'to' => $total > 0 ? $total : null,
-                'show_all' => true,
-            ];
-        } else {
-            $perPage = (int) $request->input('per_page', 10);
-            $perPage = max(1, min($perPage, 100));
-            $page = max(1, (int) $request->input('page', 1));
-
-            $paginator = $baseQuery->paginate(
-                $perPage,
-                ['*'],
-                'page',
-                $page
-            );
-
-            $rows = $paginator->items();
-
-            $pagination = [
-                'total' => $paginator->total(),
-                'per_page' => $paginator->perPage(),
-                'current_page' => $paginator->currentPage(),
-                'last_page' => $paginator->lastPage(),
-                'from' => $paginator->firstItem(),
-                'to' => $paginator->lastItem(),
-                'show_all' => false,
-            ];
-        }
-
-        return response()->json([
-            'message' => 'Data pembayaran berhasil diambil.',
-            'data' => $rows,
-            'pagination' => $pagination,
-        ]);
-    }
-
-    /**
-     * Menampilkan detail pembayaran.
-     */
-    public function show(int $id)
-    {
-        $pembayaran = Pembayaran::with([
-            'penghunian.kamar',
-            'penghunian.penghuni',
-        ])->find($id);
-
-        if (!$pembayaran) {
-            return $this->errorResponse(
-                404,
-                'Data pembayaran tidak ditemukan.',
-                'NOT_FOUND'
-            );
-        }
-
-        return response()->json([
-            'message' => 'Detail pembayaran berhasil diambil.',
-            'data' => $pembayaran,
-        ]);
-    }
-
-    /**
-     * Mencatat DP, cicilan, atau pelunasan.
-     *
-     * Pembayaran kamar bersama dicatat atas penghunian
-     * penyewa utama.
-     */
-    public function store(Request $request)
-    {
-        $validated = $this->validateRequest(
-            $request,
-            [
-                'id_penghunian' => [
-                    'required',
-                    'integer',
-                    'min:1',
-                    'exists:penghunian,id_penghunian',
-                ],
-                'jenis_pembayaran' => [
-                    'required',
-                    'string',
-                    Rule::in(['dp', 'cicilan', 'pelunasan']),
-                ],
-                'tanggal_bayar' => [
-                    'sometimes',
-                    'nullable',
-                    'date',
-                ],
-                'jumlah' => [
-                    'required',
-                    'numeric',
-                    'gt:0',
-                ],
-                'metode_pembayaran' => [
-                    'required',
-                    'string',
-                    'max:30',
-                ],
-                'bukti_pembayaran' => [
-                    'sometimes',
-                    'nullable',
-                    'string',
-                    'max:255',
-                ],
-                'tenggat_pelunasan' => [
-                    'sometimes',
-                    'nullable',
-                    'date',
-                ],
-            ],
-            [
-                'id_penghunian.required' =>
-                    'ID penghunian wajib diisi.',
-                'id_penghunian.exists' =>
-                    'Data penghunian tidak ditemukan.',
-                'jenis_pembayaran.required' =>
-                    'Jenis pembayaran wajib diisi.',
-                'jenis_pembayaran.in' =>
-                    'Jenis pembayaran hanya dp, cicilan, atau pelunasan.',
-                'jumlah.required' =>
-                    'Jumlah pembayaran wajib diisi.',
-                'jumlah.numeric' =>
-                    'Jumlah pembayaran harus berupa angka.',
-                'jumlah.gt' =>
-                    'Jumlah pembayaran harus lebih besar dari nol.',
-                'metode_pembayaran.required' =>
-                    'Metode pembayaran wajib diisi.',
-            ]
-        );
-
-        if ($validated instanceof \Illuminate\Http\JsonResponse) {
-            return $validated;
-        }
-
-        return DB::transaction(function () use ($validated) {
-
-            // 1. Memeriksa penghunian.
-            $penghunianInput = Penghunian::find(
-                $validated['id_penghunian']
-            );
-
-            if (
-                !$penghunianInput ||
-                $penghunianInput->status !== 'aktif'
-            ) {
-                return $this->errorResponse(
-                    422,
-                    'Pembayaran hanya dapat dicatat untuk penghunian aktif.',
-                    'OCCUPANCY_NOT_ACTIVE'
-                );
-            }
-
-            // 2. Mengunci kamar.
-            $kamar = Kamar::where(
-                'id_kamar',
-                $penghunianInput->id_kamar
-            )
-                ->lockForUpdate()
-                ->first();
-
-            if (!$kamar) {
-                return $this->errorResponse(
-                    404,
-                    'Data kamar tidak ditemukan.',
-                    'ROOM_NOT_FOUND'
-                );
-            }
-
-            // 3. Mengambil seluruh penghuni aktif pada kamar.
-            $penghunianAktif = Penghunian::where(
-                'id_kamar',
-                $penghunianInput->id_kamar
-            )
-                ->where('status', 'aktif')
-                ->lockForUpdate()
-                ->get();
-
-            $penghunianInputAktif = $penghunianAktif->firstWhere(
-                'id_penghunian',
-                $penghunianInput->id_penghunian
-            );
-
-            if (!$penghunianInputAktif) {
-                return $this->errorResponse(
-                    422,
-                    'Pembayaran hanya dapat dicatat untuk penghunian aktif.',
-                    'OCCUPANCY_NOT_ACTIVE'
-                );
-            }
-
-            // 4. Memastikan hanya ada satu penyewa utama.
-            $daftarUtama = $penghunianAktif->where(
-                'penyewa_utama',
-                true
-            );
-
-            if ($daftarUtama->count() > 1) {
-                return $this->errorResponse(
-                    422,
-                    'Terdapat lebih dari satu penyewa utama pada kamar ini.',
-                    'MULTIPLE_PRIMARY_TENANTS'
-                );
-            }
-
-            $penghunian = $daftarUtama->first();
-
-            // Jika hanya satu penghuni aktif, jadikan penyewa utama.
-            if (!$penghunian && $penghunianAktif->count() === 1) {
-                $penghunian = $penghunianAktif->first();
-
-                $penghunian->update([
-                    'penyewa_utama' => true,
-                ]);
-            }
-
-            if (!$penghunian) {
-                return $this->errorResponse(
-                    422,
-                    'Penyewa utama belum ditentukan.',
-                    'PRIMARY_TENANT_NOT_FOUND'
-                );
-            }
-
-            $penghunian->refresh();
-
-            // 5. Mengambil skema dan total sewa.
-            $jenis = $validated['jenis_pembayaran'];
-
-            $jumlah = round(
-                (float) $validated['jumlah'],
-                2
-            );
-
-            $skema = $penghunian->skema_sewa;
-
-            $totalSewa = round(
-                (float) ($penghunian->total_sewa ?? 0),
-                2
-            );
-
-            $periodeTagihan = null;
-            $tenggatManual = null;
-
-            // Pembayaran bulanan berdasarkan periode tagihan.
-            if ($skema === 'bulanan') {
-                if (!$penghunian->tenggat_pelunasan) {
-                    return $this->errorResponse(
-                        422,
-                        'Tenggat pembayaran belum tersedia. Lengkapi tanggal masuk dan hitung skema sewa terlebih dahulu.',
-                        'DUE_DATE_NOT_SET'
-                    );
-                }
-
-                $periodeTagihan = Carbon::parse(
-                    $penghunian->tenggat_pelunasan
-                )->startOfMonth()->toDateString();
-            }
-
-            if (
-                !in_array($skema, ['bulanan', 'tahunan'], true) ||
-                $totalSewa <= 0
-            ) {
-                return $this->errorResponse(
-                    422,
-                    'Pilih dan hitung skema sewa terlebih dahulu sebelum mencatat pembayaran.',
-                    'RENT_SCHEME_NOT_SET'
-                );
-            }
-
-            // 6. Validasi jenis pembayaran berdasarkan skema.
-            if ($skema === 'bulanan' && $jenis === 'cicilan') {
-                return $this->errorResponse(
-                    422,
-                    'Cicilan hanya diperbolehkan untuk skema sewa tahunan.',
-                    'INSTALLMENT_NOT_ALLOWED'
-                );
-            }
-
-            // 7. Validasi pembayaran DP.
-            if ($jenis === 'dp') {
-
-                // DP hanya satu kali untuk masa sewa kamar.
-                $idPenghunianAktif = $penghunianAktif
-                    ->pluck('id_penghunian')
-                    ->all();
-
-                $sudahAdaDp = Pembayaran::whereIn(
-                    'id_penghunian',
-                    $idPenghunianAktif
-                )
-                    ->where('jenis_pembayaran', 'dp')
-                    ->where('status', '!=', 'ditolak')
-                    ->exists();
-
-                if ($sudahAdaDp) {
-                    return $this->errorResponse(
-                        422,
-                        'DP untuk masa sewa ini sudah pernah dicatat dan belum ditolak.',
-                        'DP_ALREADY_EXISTS'
-                    );
-                }
-
-                $dpMinimum = round(
-                    (float) ($penghunian->dp_minimum ?? 0),
-                    2
-                );
-
-                if ($dpMinimum <= 0) {
-                    return $this->errorResponse(
-                        422,
-                        'DP minimum belum tersedia. Hitung skema sewa terlebih dahulu.',
-                        'DP_MINIMUM_NOT_SET'
-                    );
-                }
-
-                if ($jumlah > $totalSewa) {
-                    return $this->errorResponse(
-                        422,
-                        'Jumlah DP tidak boleh melebihi total sewa.',
-                        'DP_EXCEEDS_RENT',
-                        [
-                            'sisa_tagihan' => $totalSewa,
-                        ]
-                    );
-                }
-
-                if ($jumlah < $dpMinimum) {
-                    return $this->errorResponse(
-                        422,
-                        'Pembayaran DP ditolak karena jumlahnya kurang dari DP minimum Rp' .
-                            number_format($dpMinimum, 0, ',', '.') . '.',
-                        'DP_BELOW_MINIMUM',
-                        [
-                            'dp_minimum' => $dpMinimum,
-                            'jumlah_dp' => $jumlah,
-                        ]
-                    );
-                }
-
-                // Perubahan tenggat melalui DP hanya untuk tahunan.
-                if (
-                    !empty($validated['tenggat_pelunasan']) &&
-                    $skema !== 'tahunan'
-                ) {
-                    return $this->errorResponse(
-                        422,
-                        'Pengubahan tenggat melalui form DP hanya berlaku untuk sewa tahunan.',
-                        'INVALID_DUE_DATE_SCHEME'
-                    );
-                }
-
-                if (!empty($validated['tenggat_pelunasan'])) {
-                    if (
-                        $penghunian->tanggal_mulai &&
-                        Carbon::parse($validated['tenggat_pelunasan'])->lt(
-                            Carbon::parse($penghunian->tanggal_mulai)
-                        )
-                    ) {
-                        return $this->errorResponse(
-                            422,
-                            'Tenggat pelunasan tidak boleh sebelum tanggal mulai sewa.',
-                            'INVALID_DUE_DATE'
-                        );
+        // FILTER PERAN PENYEWA (MULTIPLE SELECT)
+        if ($request->filled('peran')) {
+            $peran = collect((array) $request->peran)
+                ->map(function ($value) {
+                    if (in_array($value, ['utama', '1', 1], true)) {
+                        return 1;
                     }
 
-                    $tenggatManual = $validated['tenggat_pelunasan'];
-                }
+                    if (in_array($value, ['tambahan', '0', 0], true)) {
+                        return 0;
+                    }
+
+                    return null;
+                })
+                ->filter(fn ($value) => $value !== null)
+                ->unique()
+                ->values()
+                ->all();
+
+            if (!empty($peran)) {
+                $query->whereIn('penyewa_utama', $peran);
             }
+        }
 
-            // 8. Menghitung total pembayaran terverifikasi sebelumnya.
-            $queryTerbayarSebelum = Pembayaran::where(
-                'id_penghunian',
-                $penghunian->id_penghunian
-            )
-                ->where('status', 'terverifikasi');
+        // FILTER LANTAI (MULTIPLE SELECT)
+        if ($request->filled('lantai')) {
+            $lantai = (array) $request->lantai;
 
-            if ($skema === 'bulanan') {
-                $queryTerbayarSebelum->whereDate(
-                    'periode_tagihan',
-                    $periodeTagihan
-                );
-            }
+            $query->whereHas('kamar', function ($q) use ($lantai) {
+                $q->whereIn('lantai', $lantai);
+            });
+        }
 
-            $totalTerbayarSebelum = round(
-                (float) $queryTerbayarSebelum->sum('jumlah'),
-                2
-            );
+        // SEARCH NAMA PENGHUNI
+        $search = $request->input('q', $request->input('search'));
 
-            $sisaSebelum = max(
-                0,
-                round($totalSewa - $totalTerbayarSebelum, 2)
-            );
+        if ($search) {
+            $query->whereHas('penghuni', function ($q) use ($search) {
+                $q->where('nama_penghuni', 'like', "%{$search}%");
+            });
+        }
 
-            // 9. Validasi cicilan dan pelunasan.
-            if ($jenis !== 'dp') {
+        // URUTKAN DATA
+        $query->orderByDesc('created_at');
 
-                if ($sisaSebelum <= 0) {
-                    return $this->errorResponse(
-                        422,
-                        'Tagihan sudah lunas. Tidak dapat menambahkan pembayaran lagi.',
-                        'BILL_ALREADY_PAID'
-                    );
-                }
+        // TAMPILKAN SEMUA DATA
+        $tampilkanSemua = $request->input('tampilkan_semua') == 1
+            || $request->input('per_page') === 'all';
 
-                if ($jumlah > $sisaSebelum) {
-                    return $this->errorResponse(
-                        422,
-                        'Jumlah pembayaran melebihi sisa tagihan.',
-                        'PAYMENT_EXCEEDS_REMAINING',
-                        [
-                            'sisa_tagihan' => $sisaSebelum,
-                        ]
-                    );
-                }
+        if ($tampilkanSemua) {
+            $data = $query->get();
 
-                if (
-                    $jenis === 'cicilan' &&
-                    $jumlah >= $sisaSebelum
-                ) {
-                    return $this->errorResponse(
-                        422,
-                        'Jika membayar seluruh sisa tagihan, pilih jenis pembayaran pelunasan.',
-                        'USE_SETTLEMENT_FOR_FULL_PAYMENT',
-                        [
-                            'sisa_tagihan' => $sisaSebelum,
-                        ]
-                    );
-                }
-
-                if (
-                    $jenis === 'pelunasan' &&
-                    round($jumlah, 2) !== round($sisaSebelum, 2)
-                ) {
-                    return $this->errorResponse(
-                        422,
-                        'Jumlah pelunasan harus sama dengan sisa tagihan.',
-                        'INVALID_SETTLEMENT_AMOUNT',
-                        [
-                            'sisa_tagihan' => $sisaSebelum,
-                        ]
-                    );
-                }
-            }
-
-            // Menerbitkan tagihan terlebih dahulu.
-            // Penerbitan bersifat idempoten sehingga tidak membuat duplikat.
-            app(TagihanService::class)->terbitkanTagihan($penghunian);
-
-            // 10. Menyimpan pembayaran.
-            $pembayaran = Pembayaran::create([
-                'id_penghunian' => $penghunian->id_penghunian,
-                'jenis_pembayaran' => $jenis,
-                'tanggal_bayar' => $validated['tanggal_bayar'] ?? null,
-                'periode_tagihan' => $periodeTagihan,
-                'jumlah' => $jumlah,
-                'metode_pembayaran' => $validated['metode_pembayaran'],
-                'bukti_pembayaran' => $validated['bukti_pembayaran'] ?? null,
-                'status' => 'terverifikasi',
-            ]);
-
-            // Mengalokasikan pembayaran ke tagihan tertua yang belum lunas.
-            app(TagihanService::class)->alokasikanPembayaran($pembayaran);
-
-            // Simpan tenggat manual jika dikirim pada pembayaran DP tahunan.
-            if ($tenggatManual !== null) {
-                $penghunian->update([
-                    'tenggat_pelunasan' => $tenggatManual,
-                ]);
-            }
-
-            // 11. Menghitung ulang total pembayaran.
-            $queryTotalTerbayar = Pembayaran::where(
-                'id_penghunian',
-                $penghunian->id_penghunian
-            )
-                ->where('status', 'terverifikasi');
-
-            if ($skema === 'bulanan') {
-                $queryTotalTerbayar->whereDate(
-                    'periode_tagihan',
-                    $periodeTagihan
-                );
-            }
-
-            $totalTerbayar = round(
-                (float) $queryTotalTerbayar->sum('jumlah'),
-                2
-            );
-
-            $sisaTagihan = max(
-                0,
-                round($totalSewa - $totalTerbayar, 2)
-            );
-
-            $statusPembayaran = $sisaTagihan <= 0
-                ? 'lunas'
-                : 'belum_lunas';
-
-            $tenggatBaruOtomatis = null;
-
-            // 12. Memajukan tenggat jika pembayaran bulanan lunas.
-            if (
-                $skema === 'bulanan' &&
-                $statusPembayaran === 'lunas'
-            ) {
-                $tenggatBaruOtomatis = app(TenggatSewaService::class)
-                    ->majukanJikaLunas(
-                        $penghunian,
-                        $periodeTagihan,
-                        $totalTerbayar
-                    );
-            }
-
-            // 13. Memperbarui status pembayaran penghunian.
-            $penghunian->update([
-                'status_pembayaran' => $statusPembayaran,
-        ]);
             return response()->json([
-                'message' => $jenis === 'dp'
-                    ? 'DP berhasil dicatat.'
-                    : 'Pembayaran berhasil dicatat.',
-                'data' => [
-                    'pembayaran' => $pembayaran->fresh()->load([
-                        'penghunian.kamar',
-                        'penghunian.penghuni',
-                    ]),
-                    'total_sewa' => $totalSewa,
-                    'total_terbayar' => $totalTerbayar,
-                    'sisa_tagihan' => $sisaTagihan,
-                    'status_pembayaran' => $statusPembayaran,
-                    'periode_tagihan' => $periodeTagihan,
-                    'tenggat_pelunasan_baru' => $tenggatBaruOtomatis,
-                ],
-            ], 201);
-        });
-    }
-
-    /**
-     * Memperbarui pembayaran yang belum terverifikasi.
-     */
-    public function update(Request $request, int $id)
-    {
-        $pembayaran = Pembayaran::find($id);
-
-        if (!$pembayaran) {
-            return $this->errorResponse(
-                404,
-                'Data pembayaran tidak ditemukan.',
-                'NOT_FOUND'
-            );
+                'message' => 'Data penghunian berhasil ditampilkan',
+                'data' => $data,
+                'pagination' => null
+            ]);
         }
 
-        if ($pembayaran->status === 'terverifikasi') {
-            return $this->errorResponse(
-                422,
-                'Pembayaran yang sudah terverifikasi tidak dapat diubah.',
-                'PAYMENT_ALREADY_VERIFIED'
-            );
-        }
+        // PAGINATION
+        $perPage = (int) $request->input('per_page', 10);
+        $perPage = max(1, min($perPage, 100));
 
-        $validated = $this->validateRequest(
-            $request,
-            [
-                'tanggal_bayar' => [
-                    'sometimes',
-                    'nullable',
-                    'date',
-                ],
-                'jumlah' => [
-                    'sometimes',
-                    'numeric',
-                    'gt:0',
-                ],
-                'metode_pembayaran' => [
-                    'sometimes',
-                    'string',
-                    'max:30',
-                ],
-                'bukti_pembayaran' => [
-                    'sometimes',
-                    'nullable',
-                    'string',
-                    'max:255',
-                ],
-            ],
-            [
-                'jumlah.gt' =>
-                    'Jumlah pembayaran harus lebih besar dari nol.',
-            ]
-        );
-
-        if ($validated instanceof \Illuminate\Http\JsonResponse) {
-            return $validated;
-        }
-
-        if (empty($validated)) {
-            return $this->errorResponse(
-                422,
-                'Tidak ada data yang dikirim untuk diperbarui.',
-                'VALIDATION_ERROR',
-                [
-                    'request' => [
-                        'Minimal satu field harus dikirim.',
-                    ],
-                ]
-            );
-        }
-
-        $pembayaran->update($validated);
+        $data = $query->paginate($perPage)->appends($request->query());
 
         return response()->json([
-            'message' => 'Data pembayaran berhasil diperbarui.',
-            'data' => $pembayaran->fresh()->load([
-                'penghunian.kamar',
-                'penghunian.penghuni',
-            ]),
+            'message' => 'Data penghunian berhasil ditampilkan',
+            'data' => $data->items(),
+            'pagination' => [
+                'current_page' => $data->currentPage(),
+                'per_page' => $data->perPage(),
+                'total' => $data->total(),
+                'last_page' => $data->lastPage()
+            ]
         ]);
     }
 
     /**
-     * Mengubah status pembayaran dan menghitung ulang
-     * status pembayaran pada penghunian.
+     * Menambahkan penghuni baru sekaligus membuat penghunian.
+     * Penghuni pertama pada kamar otomatis menjadi penyewa utama.
      */
-    public function updateStatus(Request $request, int $id)
+    public function storeDenganPenghuni(Request $request)
     {
-        $validated = $this->validateRequest(
-            $request,
-            [
-                'status' => [
-                    'required',
-                    'string',
-                    Rule::in([
-                        'menunggu_verifikasi',
-                        'terverifikasi',
-                        'ditolak',
-                    ]),
-                ],
+        $validator = Validator::make($request->all(), [
+            'id_kamar' => [
+                'required',
+                'integer',
+                'exists:kamar,id_kamar',
             ],
-            [
-                'status.required' =>
-                    'Status pembayaran wajib diisi.',
-                'status.in' =>
-                    'Status hanya boleh menunggu_verifikasi, terverifikasi, atau ditolak.',
-            ]
-        );
+            'nama_penghuni' => [
+                'required',
+                'string',
+                'max:255',
+            ],
+            'no_telepon' => [
+                'nullable',
+                'string',
+                'max:20',
+            ],
+            'alamat' => [
+                'nullable',
+                'string',
+            ],
+            'tanggal_mulai' => [
+                'nullable',
+                'date',
+            ],
+            'tanggal_selesai' => [
+                'nullable',
+                'date',
+                'after_or_equal:tanggal_mulai',
+            ],
+        ]);
 
-        if ($validated instanceof \Illuminate\Http\JsonResponse) {
-            return $validated;
+        if ($validator->fails()) {
+            return response()->json([
+                'message' => 'Data yang dikirim tidak valid.',
+                'error' => [
+                    'code' => 'VALIDATION_ERROR',
+                    'details' => $validator->errors(),
+                ],
+            ], 422);
         }
 
-        return DB::transaction(function () use ($validated, $id) {
+        $data = $validator->validated();
 
-            // Mengambil data awal pembayaran.
-            $pembayaranAwal = Pembayaran::find($id);
-
-            if (!$pembayaranAwal) {
-                return $this->errorResponse(
-                    404,
-                    'Data pembayaran tidak ditemukan.',
-                    'PAYMENT_NOT_FOUND'
-                );
-            }
-
-            $penghunianAwal = Penghunian::find(
-                $pembayaranAwal->id_penghunian
-            );
-
-            if (!$penghunianAwal) {
-                return $this->errorResponse(
-                    404,
-                    'Data penghunian tidak ditemukan.',
-                    'OCCUPANCY_NOT_FOUND'
-                );
-            }
-
-            // Mengunci kamar terlebih dahulu.
+        $hasil = DB::transaction(function () use ($data) {
             $kamar = Kamar::where(
                 'id_kamar',
-                $penghunianAwal->id_kamar
+                $data['id_kamar']
             )
                 ->lockForUpdate()
-                ->first();
+                ->firstOrFail();
 
-            if (!$kamar) {
-                return $this->errorResponse(
-                    404,
-                    'Data kamar tidak ditemukan.',
-                    'ROOM_NOT_FOUND'
-                );
-            }
-
-            // Mengunci penghunian aktif pada kamar.
-            $penghunianAktif = Penghunian::where(
+            $jumlahAktif = Penghunian::where(
                 'id_kamar',
                 $kamar->id_kamar
             )
                 ->where('status', 'aktif')
-                ->lockForUpdate()
-                ->get();
+                ->count();
 
-            // Mengunci penghunian dan pembayaran.
-            $penghunian = Penghunian::where(
-                'id_penghunian',
-                $pembayaranAwal->id_penghunian
-            )
-                ->lockForUpdate()
-                ->first();
-
-            $pembayaran = Pembayaran::where(
-                'id_pembayaran',
-                $id
-            )
-                ->lockForUpdate()
-                ->first();
-
-            if (!$pembayaran || !$penghunian) {
-                return $this->errorResponse(
-                    404,
-                    'Data pembayaran atau penghunian tidak ditemukan.',
-                    'DATA_NOT_FOUND'
-                );
-            }
-
-            $statusBaru = $validated['status'];
-            $statusSebelumnya = $pembayaran->status;
-
-            $totalSewa = round(
-                (float) ($penghunian->total_sewa ?? 0),
-                2
-            );
-
-            $skema = $penghunian->skema_sewa;
-
-            // Menentukan periode tagihan bulanan.
-            $periodeTagihan = null;
-
-            if ($skema === 'bulanan') {
-                if ($pembayaran->periode_tagihan) {
-                    $periodeTagihan = Carbon::parse(
-                        $pembayaran->periode_tagihan
-                    )->startOfMonth()->toDateString();
-                } elseif ($penghunian->tenggat_pelunasan) {
-                    $periodeTagihan = Carbon::parse(
-                        $penghunian->tenggat_pelunasan
-                    )->startOfMonth()->toDateString();
-                } elseif ($pembayaran->tanggal_bayar) {
-                    $periodeTagihan = Carbon::parse(
-                        $pembayaran->tanggal_bayar
-                    )->startOfMonth()->toDateString();
-                } else {
-                    return $this->errorResponse(
-                        422,
-                        'Periode tagihan pembayaran belum tersedia.',
-                        'BILLING_PERIOD_NOT_SET'
-                    );
-                }
-            }
-
-            // Validasi ketika pembayaran akan diverifikasi.
-            if ($statusBaru === 'terverifikasi') {
-
-                if (
-                    !in_array($skema, ['bulanan', 'tahunan'], true) ||
-                    $totalSewa <= 0
-                ) {
-                    return $this->errorResponse(
-                        422,
-                        'Skema sewa dan total sewa belum dihitung.',
-                        'RENT_SCHEME_NOT_SET'
-                    );
-                }
-
-                if (
-                    $skema === 'bulanan' &&
-                    $pembayaran->jenis_pembayaran === 'cicilan'
-                ) {
-                    return $this->errorResponse(
-                        422,
-                        'Cicilan hanya tersedia untuk skema tahunan.',
-                        'INSTALLMENT_NOT_ALLOWED'
-                    );
-                }
-
-                // Validasi DP.
-                if ($pembayaran->jenis_pembayaran === 'dp') {
-
-                    $dpMinimum = round(
-                        (float) ($penghunian->dp_minimum ?? 0),
-                        2
-                    );
-
-                    $jumlahDp = round(
-                        (float) $pembayaran->jumlah,
-                        2
-                    );
-
-                    if ($dpMinimum <= 0) {
-                        return $this->errorResponse(
-                            422,
-                            'DP minimum belum dihitung.',
-                            'DP_MINIMUM_NOT_SET'
-                        );
-                    }
-
-                    if ($jumlahDp < $dpMinimum) {
-                        return $this->errorResponse(
-                            422,
-                            'DP tidak dapat diverifikasi karena jumlahnya kurang dari DP minimum Rp' .
-                                number_format($dpMinimum, 0, ',', '.') . '.',
-                            'DP_BELOW_MINIMUM',
-                            [
-                                'dp_minimum' => $dpMinimum,
-                                'jumlah_dp' => $jumlahDp,
-                            ]
-                        );
-                    }
-
-                    // Mencegah DP ganda pada kamar yang sama.
-                    $idPenghunianAktif = $penghunianAktif
-                        ->pluck('id_penghunian')
-                        ->all();
-
-                    $dpLain = Pembayaran::whereIn(
-                        'id_penghunian',
-                        $idPenghunianAktif
-                    )
-                        ->where('jenis_pembayaran', 'dp')
-                        ->where('status', '!=', 'ditolak')
-                        ->where(
-                            'id_pembayaran',
-                            '!=',
-                            $pembayaran->id_pembayaran
-                        )
-                        ->exists();
-
-                    if ($dpLain) {
-                        return $this->errorResponse(
-                            422,
-                            'DP lain sudah tercatat untuk masa sewa kamar ini.',
-                            'DP_ALREADY_EXISTS'
-                        );
-                    }
-                }
-
-                // Menghitung pembayaran terverifikasi lainnya.
-                $queryPembayaranLain = Pembayaran::where(
-                    'id_penghunian',
-                    $penghunian->id_penghunian
-                )
-                    ->where('status', 'terverifikasi')
-                    ->where(
-                        'id_pembayaran',
-                        '!=',
-                        $pembayaran->id_pembayaran
-                    );
-
-                if ($skema === 'bulanan') {
-                    $queryPembayaranLain->whereDate(
-                        'periode_tagihan',
-                        $periodeTagihan
-                    );
-                }
-
-                $totalPembayaranLain = round(
-                    (float) $queryPembayaranLain->sum('jumlah'),
-                    2
-                );
-
-                $sisaSebelum = max(
-                    0,
-                    round($totalSewa - $totalPembayaranLain, 2)
-                );
-
-                $jumlah = round(
-                    (float) $pembayaran->jumlah,
-                    2
-                );
-
-                if ($jumlah > $sisaSebelum) {
-                    return $this->errorResponse(
-                        422,
-                        'Verifikasi pembayaran menyebabkan jumlah pembayaran melebihi sisa tagihan.',
-                        'PAYMENT_EXCEEDS_REMAINING',
-                        [
-                            'sisa_tagihan' => $sisaSebelum,
-                        ]
-                    );
-                }
-
-                if (
-                    $pembayaran->jenis_pembayaran === 'pelunasan' &&
-                    round($jumlah, 2) !== round($sisaSebelum, 2)
-                ) {
-                    return $this->errorResponse(
-                        422,
-                        'Jumlah pelunasan harus sama dengan sisa tagihan.',
-                        'INVALID_FINAL_PAYMENT_AMOUNT',
-                        [
-                            'sisa_tagihan' => $sisaSebelum,
-                        ]
-                    );
-                }
-
-                if (
-                    $pembayaran->jenis_pembayaran === 'cicilan' &&
-                    $jumlah >= $sisaSebelum
-                ) {
-                    return $this->errorResponse(
-                        422,
-                        'Jika membayar seluruh sisa tagihan, pilih jenis pembayaran pelunasan.',
-                        'USE_SETTLEMENT_FOR_FULL_PAYMENT',
-                        [
-                            'sisa_tagihan' => $sisaSebelum,
-                        ]
-                    );
-                }
-            }
-
-            // Memperbarui status pembayaran.
-            $pembayaran->update([
-                'status' => $statusBaru,
-            ]);
-
-            $tagihanService = app(TagihanService::class);
-
-            // Jika pembayaran sebelumnya terverifikasi,
-            // tetapi sekarang tidak lagi terverifikasi,
-            // batalkan seluruh alokasi pembayarannya.
-            if (
-                $statusSebelumnya === 'terverifikasi' &&
-                $statusBaru !== 'terverifikasi'
-            ) {
-                $tagihanService->batalkanAlokasiPembayaran($pembayaran);
-        }
-        
-        // Jika status berubah menjadi terverifikasi,
-        // alokasikan pembayaran ke tagihan tertua yang belum lunas.
-        if (
-            $statusBaru === 'terverifikasi' &&
-            $statusSebelumnya !== 'terverifikasi'
-        ) {
-            $tagihanService->alokasikanPembayaran($pembayaran);
-        }
-
-            // Menghitung ulang total pembayaran terverifikasi.
-            $queryTotalTerbayar = Pembayaran::where(
-                'id_penghunian',
-                $penghunian->id_penghunian
-            )
-                ->where('status', 'terverifikasi');
-
-            if ($skema === 'bulanan' && $periodeTagihan) {
-                $queryTotalTerbayar->whereDate(
-                    'periode_tagihan',
-                    $periodeTagihan
-                );
-            }
-
-            $totalTerbayar = round(
-                (float) $queryTotalTerbayar->sum('jumlah'),
-                2
-            );
-
-            $sisaTagihan = max(
-                0,
-                round($totalSewa - $totalTerbayar, 2)
-            );
-
-            $statusPembayaran = (
-                $totalSewa > 0 &&
-                $sisaTagihan <= 0
-            ) ? 'lunas' : 'belum_lunas';
-
-            $tenggatBaruOtomatis = null;
-
-            // Tenggat hanya maju ketika status berubah menjadi terverifikasi.
-            if (
-                $skema === 'bulanan' &&
-                $statusSebelumnya !== 'terverifikasi' &&
-                $statusBaru === 'terverifikasi' &&
-                $statusPembayaran === 'lunas'
-            ) {
-                $tenggatBaruOtomatis = app(TenggatSewaService::class)
-                    ->majukanJikaLunas(
-                        $penghunian,
-                        $periodeTagihan,
-                        $totalTerbayar
-                    );
-            }
-
-            // Memperbarui status pembayaran penghunian.
-            $penghunian->update([
-                'status_pembayaran' => $statusPembayaran,
-            ]);
-            return response()->json([
-                'message' => 'Status pembayaran berhasil diperbarui.',
-                'data' => [
-                    'pembayaran' => $pembayaran->fresh()->load([
-                        'penghunian.kamar',
-                        'penghunian.penghuni',
-                    ]),
-                    'total_sewa' => $totalSewa,
-                    'total_terbayar' => $totalTerbayar,
-                    'sisa_tagihan' => $sisaTagihan,
-                    'status_pembayaran' => $statusPembayaran,
-                    'periode_tagihan' => $skema === 'bulanan'
-                        ? $periodeTagihan
-                        : null,
-                    'tenggat_pelunasan_baru' => $tenggatBaruOtomatis,
-                ],
-            ]);
-        });
-    }
-
-    /**
-     * Daftar pembayaran per kamar.
-     *
-     * Satu kamar menghasilkan satu baris dan nama yang ditampilkan
-     * adalah nama penyewa utama.
-     */
-    
-public function perKamar(Request $request)
-{
-    $this->normalizeFilterValues($request, [
-    'status_tagihan',
-    'status_pembayaran',
-    'skema_sewa',
-    'jenis_tagihan',
-    'lantai',
-]);
-
-    $validated = $request->validate([
-        'page' => ['sometimes', 'integer', 'min:1'],
-        'per_page' => ['sometimes', 'regex:/^(all|[1-9][0-9]*)$/i'],
-        'tampilkan_semua' => ['sometimes', 'boolean'],
-
-        'status_tagihan' => [
-            'sometimes',
-            'nullable',
-            Rule::in([
-                'belum_bayar',
-                'belum_lunas',
-                'sudah_lunas',
-            ]),
-        ],
-
-        'status_pembayaran' => [
-            'sometimes',
-            'nullable',
-            Rule::in([
-                'belum_bayar',
-                'belum_lunas',
-                'sudah_lunas',
-        ]),
-    ],
-
-        'skema_sewa' => [
-            'sometimes',
-            'nullable',
-            Rule::in(['bulanan', 'tahunan']),
-        ],
-
-        'jenis_tagihan' => [
-            'sometimes',
-            'nullable',
-            Rule::in(['bulanan', 'tahunan']),
-    ],
-
-        'lantai' => [
-            'sometimes',
-            'nullable',
-            Rule::in(['1', '2']),
-        ],
-    ]);
-
-    $tagihanService = app(TagihanService::class);
-
-    // Ambil seluruh penghunian aktif beserta relasinya.
-    $penghunianAktif = Penghunian::with([
-        'kamar',
-        'penghuni',
-    ])
-        ->where('status', 'aktif')
-        ->get();
-
-        $rows = $penghunianAktif
-        ->groupBy('id_kamar')
-        ->map(function ($daftar) use ($tagihanService) {
-
-            $penghunianPertama = $daftar->first();
-            $kamar = $penghunianPertama->kamar;
-
-            if (!$kamar) {
-                return null;
-            }
-
-            // Tentukan penyewa utama.
-            $utamaList = $daftar->filter(
-                fn ($item) => (bool) $item->penyewa_utama
-            );
-
-            // Gunakan penyewa utama hanya jika tepat satu orang.
-            if ($utamaList->count() === 1) {
-                $utama = $utamaList->first();
-            } elseif (
-                $utamaList->count() === 0 &&
-                $daftar->count() === 1
-            ) {
-                // Kompatibilitas untuk kamar dengan satu penghuni.
-                $utama = $daftar->first();
-        
-            } else {
-                // Jangan memilih penyewa utama secara acak.
+            if ($jumlahAktif >= 2) {
                 return [
-                    'id_kamar' => $kamar->id_kamar,
-                    'no_kamar' => $kamar->no_kamar,
-                    'lantai' => $kamar->lantai,
-                    'penyewa_utama' => null,
-                    'id_penghunian' => null,
-                    'jumlah_penghuni_aktif' => $daftar->count(),
-                    'jenis_tagihan' => null,
-                    'skema_sewa' => null,
-                    'periode' => '-',
-                    'jatuh_tempo' => null,
-                    'jumlah_tagihan' => null,
-                    'jumlah_terbayar' => null,
-                    'sisa_tagihan' => null,
-                    'status_tagihan' => 'belum_bayar',
-                    'id_tagihan' => null,
-                    'aksi_pembayaran' => 'tidak_ada',
-                    'riwayat_url' => '/api/pembayaran/kamar/'
-                        . $kamar->id_kamar . '/riwayat',
+                    'error' => true,
+                    'status' => 422,
+                    'message' => 'Kamar sudah penuh (kapasitas maksimal 2 penghuni).',
+                    'code' => 'ROOM_FULL',
                 ];
             }
 
-            // Periksa apakah skema sewa sudah dipilih.
-            $skemaTersedia = in_array(
-                $utama->skema_sewa,
-                ['bulanan', 'tahunan'],
+            $adaPenghuniAktif = $jumlahAktif > 0;
+
+            $penghuni = Penghuni::create([
+                'nama_penghuni' => $data['nama_penghuni'],
+                'no_telepon' => $data['no_telepon'] ?? null,
+                'alamat' => $data['alamat'] ?? null,
+            ]);
+
+            $penghunian = Penghunian::create([
+                'id_kamar' => $kamar->id_kamar,
+                'id_penghuni' => $penghuni->id_penghuni,
+                'tanggal_mulai' => $data['tanggal_mulai'] ?? null,
+                'tanggal_selesai' => $data['tanggal_selesai'] ?? null,
+                'status' => 'aktif',
+                'penyewa_utama' => !$adaPenghuniAktif,
+                'status_pembayaran' => 'belum_lunas',
+            ]);
+
+            $kamar->update([
+                'status' => 'terisi',
+            ]);
+
+            return [
+                'penghuni' => $penghuni,
+                'penghunian' => $penghunian->load([
+                    'kamar',
+                    'penghuni',
+                    'pembayaran',
+                ]),
+            ];
+        });
+
+        if (isset($hasil['error']) && $hasil['error']) {
+            return response()->json([
+                'message' => $hasil['message'],
+                'error' => [
+                    'code' => $hasil['code'] ?? 'INVALID_OPERATION',
+                ],
+            ], $hasil['status'] ?? 422);
+        }
+
+        return response()->json([
+            'message' => 'Penghuni dan penghunian berhasil ditambahkan.',
+            'data' => $hasil,
+        ], 201);
+    }
+
+    /**
+     * Menambahkan penghunian untuk penghuni yang sudah terdaftar.
+     */
+    public function store(Request $request)
+    {
+        $validator = Validator::make($request->all(), [
+            'id_kamar' => [
+                'required',
+                'integer',
+                'exists:kamar,id_kamar',
+            ],
+            'id_penghuni' => [
+                'required',
+                'integer',
+                'exists:penghuni,id_penghuni',
+            ],
+            'tanggal_mulai' => [
+                'nullable',
+                'date',
+            ],
+            'tanggal_selesai' => [
+                'nullable',
+                'date',
+                'after_or_equal:tanggal_mulai',
+            ],
+        ]);
+
+        if ($validator->fails()) {
+            return response()->json([
+                'message' => 'Data yang dikirim tidak valid.',
+                'error' => [
+                    'code' => 'VALIDATION_ERROR',
+                    'details' => $validator->errors(),
+                ],
+            ], 422);
+        }
+
+        $data = $validator->validated();
+
+        $hasil = DB::transaction(function () use ($data) {
+            $kamar = Kamar::where(
+                'id_kamar',
+                $data['id_kamar']
+            )
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            $sudahTerdaftar = Penghunian::where(
+                'id_kamar',
+                $data['id_kamar']
+            )
+                ->where('id_penghuni', $data['id_penghuni'])
+                ->where('status', 'aktif')
+                ->exists();
+
+            if ($sudahTerdaftar) {
+                return [
+                    'error' => true,
+                    'status' => 409,
+                    'code' => 'TENANT_ALREADY_REGISTERED',
+                    'message' => 'Penghuni sudah terdaftar pada kamar ini.',
+                ];
+            }
+
+            $jumlahAktif = Penghunian::where(
+                'id_kamar',
+                $data['id_kamar']
+            )
+                ->where('status', 'aktif')
+                ->count();
+
+            if ($jumlahAktif >= 2) {
+                return [
+                    'error' => true,
+                    'status' => 422,
+                    'code' => 'ROOM_FULL',
+                    'message' => 'Kamar sudah penuh (kapasitas maksimal 2 penghuni).',
+                ];
+            }
+
+            $adaPenghuniAktif = $jumlahAktif > 0;
+
+            $penghunian = Penghunian::create([
+                'id_kamar' => $data['id_kamar'],
+                'id_penghuni' => $data['id_penghuni'],
+                'tanggal_mulai' => $data['tanggal_mulai'] ?? null,
+                'tanggal_selesai' => $data['tanggal_selesai'] ?? null,
+                'status' => 'aktif',
+                'penyewa_utama' => !$adaPenghuniAktif,
+                'status_pembayaran' => 'belum_lunas',
+            ]);
+
+            $kamar->update([
+                'status' => 'terisi',
+            ]);
+
+            return [
+                'error' => false,
+                'data' => $penghunian->load([
+                    'kamar',
+                    'penghuni',
+                    'pembayaran',
+                ]),
+            ];
+        });
+
+        if ($hasil['error']) {
+            return response()->json([
+                'message' => $hasil['message'],
+                'error' => [
+                    'code' => $hasil['code'] ?? 'TENANT_ALREADY_REGISTERED',
+                ],
+            ], $hasil['status'] ?? 409);
+        }
+
+        return response()->json([
+            'message' => 'Penghunian berhasil ditambahkan.',
+            'data' => $hasil['data'],
+        ], 201);
+    }
+
+    /**
+     * Menampilkan detail penghunian.
+     */
+    public function show(int $id)
+    {
+        $penghunian = Penghunian::with([
+            'kamar',
+            'penghuni',
+            'pembayaran',
+        ])->find($id);
+
+        if (!$penghunian) {
+            return response()->json([
+                'message' => 'Data penghunian tidak ditemukan.',
+                'error' => [
+                    'code' => 'OCCUPANCY_NOT_FOUND',
+                ],
+            ], 404);
+        }
+
+        return response()->json([
+            'message' => 'Data penghunian berhasil diambil.',
+            'data' => $penghunian,
+        ]);
+    }
+
+    /**
+     * Memperbarui tanggal penghunian.
+     */
+    public function update(Request $request, int $id)
+    {
+        $penghunian = Penghunian::find($id);
+
+        if (!$penghunian) {
+            return response()->json([
+                'message' => 'Data penghunian tidak ditemukan.',
+                'error' => [
+                    'code' => 'OCCUPANCY_NOT_FOUND',
+                ],
+            ], 404);
+        }
+
+        $validated = $request->validate([
+            'tanggal_mulai' => [
+                'sometimes',
+                'nullable',
+                'date',
+            ],
+            'tanggal_selesai' => [
+                'sometimes',
+                'nullable',
+                'date',
+                'after_or_equal:tanggal_mulai',
+            ],
+        ]);
+
+        $penghunian->update($validated);
+
+        return response()->json([
+            'message' => 'Data penghunian berhasil diperbarui.',
+            'data' => $penghunian->fresh()->load([
+                'kamar',
+                'penghuni',
+                'pembayaran',
+            ]),
+        ]);
+    }
+
+    /**
+     * Mengubah penyewa utama pada satu kamar.
+     */
+    public function setPenyewaUtama(Request $request, int $id)
+    {
+        $validated = $request->validate([
+            'id_kamar' => [
+                'required',
+                'integer',
+            ],
+        ]);
+
+        $hasil = DB::transaction(function () use ($id, $validated) {
+            Kamar::where(
+                'id_kamar',
+                $validated['id_kamar']
+            )
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            $target = Penghunian::where(
+                'id_penghunian',
+                $id
+            )
+                ->where('id_kamar', $validated['id_kamar'])
+                ->where('status', 'aktif')
+                ->first();
+
+            if (!$target) {
+                return null;
+            }
+
+            Penghunian::where(
+                'id_kamar',
+                $validated['id_kamar']
+            )
+                ->where('status', 'aktif')
+                ->update([
+                    'penyewa_utama' => false,
+                ]);
+
+            $target->update([
+                'penyewa_utama' => true,
+            ]);
+
+            return $target->fresh()->load([
+                'kamar',
+                'penghuni',
+            ]);
+        });
+
+        if (!$hasil) {
+            return response()->json([
+                'message' => 'Penghunian aktif untuk kamar tersebut tidak ditemukan.',
+                'error' => [
+                    'code' => 'OCCUPANCY_NOT_FOUND',
+                ],
+            ], 404);
+        }
+
+        return response()->json([
+            'message' => 'Penyewa utama berhasil diubah.',
+            'data' => $hasil,
+        ]);
+    }
+
+    /**
+     * Endpoint pencatatan DP dialihkan ke PembayaranController.
+     */
+    public function catatDp(Request $request, int $id)
+    {
+        $request->merge([
+            'id_penghunian' => $id,
+            'jenis_pembayaran' => 'dp',
+        ]);
+
+        return app(PembayaranController::class)->store($request);
+    }
+
+    /**
+     * Menghitung total sewa, DP minimum, dan tenggat berdasarkan skema.
+     */
+    public function hitung(Request $request, int $id)
+    {
+        $validated = $request->validate([
+            'skema_sewa' => [
+                'required',
+                Rule::in([
+                    'bulanan',
+                    'tahunan',
+                ]),
+            ],
+        ], [
+            'skema_sewa.required' => 'Pilih skema sewa terlebih dahulu.',
+            'skema_sewa.in' => 'Skema sewa harus bulanan atau tahunan.',
+        ]);
+
+        return DB::transaction(function () use ($validated, $id) {
+            $penghunian = Penghunian::with('kamar')
+                ->lockForUpdate()
+                ->find($id);
+
+            if (!$penghunian) {
+                return response()->json([
+                    'message' => 'Data penghunian tidak ditemukan.',
+                    'error' => [
+                        'code' => 'OCCUPANCY_NOT_FOUND',
+                    ],
+                ], 404);
+            }
+
+            if ($penghunian->status !== 'aktif') {
+                return response()->json([
+                    'message' => 'Skema sewa hanya dapat diatur untuk penghunian aktif.',
+                    'error' => [
+                        'code' => 'OCCUPANCY_NOT_ACTIVE',
+                    ],
+                ], 422);
+            }
+
+            $penghuniAktif = Penghunian::where(
+                'id_kamar',
+                $penghunian->id_kamar
+            )
+                ->where('status', 'aktif')
+                ->lockForUpdate()
+                ->get();
+
+            $utama = $penghuniAktif->firstWhere(
+                'penyewa_utama',
                 true
             );
 
-            $tagihan = null;
+            if (
+                !$utama &&
+                $penghuniAktif->count() === 1
+            ) {
+                $utama = $penghuniAktif->first();
 
-            if ($skemaTersedia) {
-                // Ambil tagihan tertua yang masih memiliki sisa.
-                $tagihan = Tagihan::where(
-                    'id_penghunian',
-                    $utama->id_penghunian
-                )
-                    ->where('sisa_tagihan', '>', 0)
-                    ->orderBy('jatuh_tempo')
-                    ->orderBy('id_tagihan')
-                    ->first();
+                $utama->update([
+                    'penyewa_utama' => true,
+                ]);
+            }
 
-                // Jika semuanya lunas, ambil tagihan terakhir.
-                if (!$tagihan) {
-                    $tagihan = Tagihan::where(
-                        'id_penghunian',
-                        $utama->id_penghunian
-                    )
-                        ->orderByDesc('jatuh_tempo')
-                        ->orderByDesc('id_tagihan')
-                        ->first();
+            if (
+                !$utama ||
+                (int) $utama->id_penghunian !==
+                (int) $penghunian->id_penghunian
+            ) {
+                return response()->json([
+                    'message' => 'Skema sewa harus diatur melalui penghunian penyewa utama.',
+                    'error' => [
+                        'code' => 'NOT_PRIMARY_TENANT',
+                    ],
+                ], 422);
+            }
+
+            $idPenghunianAktif = Penghunian::where(
+                'id_kamar',
+                $penghunian->id_kamar
+            )
+                ->where('status', 'aktif')
+                ->pluck('id_penghunian');
+
+            $sudahAdaPembayaran = Pembayaran::whereIn(
+                'id_penghunian',
+                $idPenghunianAktif
+            )->exists();
+
+            if ($sudahAdaPembayaran) {
+                return response()->json([
+                    'message' => 'Skema sewa tidak dapat diubah setelah pembayaran dicatat.',
+                    'error' => [
+                        'code' => 'PAYMENT_ALREADY_EXISTS',
+                    ],
+                ], 422);
+            }
+
+            $kamar = $penghunian->kamar;
+
+            if (!$kamar) {
+                return response()->json([
+                    'message' => 'Data kamar tidak ditemukan.',
+                    'error' => [
+                        'code' => 'ROOM_NOT_FOUND',
+                    ],
+                ], 404);
+            }
+
+            if ($validated['skema_sewa'] === 'bulanan') {
+                if (
+                    !is_numeric($kamar->harga) ||
+                    (float) $kamar->harga <= 0
+                ) {
+                    return response()->json([
+                        'message' => 'Harga sewa bulanan kamar belum diisi atau tidak valid.',
+                        'error' => [
+                            'code' => 'INVALID_MONTHLY_RENT',
+                        ],
+                    ], 422);
+                }
+
+                $totalSewa = round(
+                    (float) $kamar->harga,
+                    2
+                );
+
+                $dpMinimum = round(
+                    $totalSewa * 0.5,
+                    2
+                );
+
+                // Tenggat pertama mengikuti tanggal masuk.
+
+                $tenggat = $penghunian->tanggal_mulai
+                    ? Carbon::parse($penghunian->tanggal_mulai)->toDateString()
+                    : null;
+
+                } else {
+
+                // Harga tahunan berdasarkan jumlah penghuni aktif
+                    $jumlahPenghuni = $penghuniAktif->count();
+
+                    if ($jumlahPenghuni < 1 || $jumlahPenghuni > 2) {
+                        return response()->json([
+                            'message' => 'Jumlah penghuni kamar tidak valid.',
+                            'error' => [
+                                'code' => 'INVALID_TENANT_COUNT',
+                            ],
+                        ], 422);
+                    }
+
+                    // Harga tahunan:
+                    // 1 orang = Rp5.000.000
+                    // 2 orang = Rp6.900.000
+                    $totalSewa = $jumlahPenghuni === 1
+                        ? 5000000
+                        : 6900000;
+
+                    // DP minimum tahunan tetap Rp300.000
+                    $dpMinimum = 300000;
+
+                    // Tenggat pelunasan bulan setelah tanggal masuk
+                    $tenggat = $penghunian->tanggal_mulai
+                        ? Carbon::parse($penghunian->tanggal_mulai)
+                            ->addMonthsNoOverflow(2)
+                            ->toDateString()
+                        : null;
+                
+                }
+            $penghunian->update([
+                'skema_sewa' => $validated['skema_sewa'],
+                'total_sewa' => $totalSewa,
+                'dp_minimum' => $dpMinimum,
+                'tenggat_pelunasan' => $tenggat,
+                'status_pembayaran' => 'belum_lunas',
+            ]);
+
+            // Terbitkan tagihan pertama setelah skema dan tenggat disimpan.
+            $penghunian->refresh();
+            
+            app(TagihanService::class)
+                ->terbitkanTagihan($penghunian);
+
+            return response()->json([
+                'message' => $tenggat === null
+    ? 'DP berhasil dihitung. Isi tanggal masuk untuk menghitung tenggat.'
+    : 'Perhitungan sewa, DP minimum, dan tenggat berhasil disimpan.',
+                'data' => $penghunian->fresh()->load([
+                    'kamar',
+                    'penghuni',
+                    'pembayaran',
+                ]),
+            ]);
+        });
+    }
+
+    /**
+     * Mengubah tenggat pembayaran tahunan.
+     */
+    public function ubahTenggat(Request $request, int $id)
+    {
+        $validated = $request->validate([
+            'tenggat_pelunasan' => [
+                'required',
+                'date',
+            ],
+        ]);
+
+        $penghunian = Penghunian::find($id);
+
+        if (!$penghunian) {
+            return response()->json([
+                'message' => 'Data penghunian tidak ditemukan.',
+                'error' => [
+                    'code' => 'OCCUPANCY_NOT_FOUND',
+                ],
+            ], 404);
+        }
+
+        if ($penghunian->skema_sewa !== 'tahunan') {
+            return response()->json([
+                'message' => 'Pengubahan tenggat hanya berlaku untuk sewa tahunan.',
+                'error' => [
+                    'code' => 'INVALID_RENT_SCHEME',
+                ],
+            ], 422);
+        }
+
+        if (!$penghunian->tanggal_mulai) {
+            return response()->json([
+                'message' => 'Isi tanggal masuk terlebih dahulu sebelum mengubah tenggat.',
+                'error' => [
+                    'code' => 'START_DATE_NOT_SET',
+                ],
+            ], 422);
+        }
+
+        $tanggalMulai = Carbon::parse(
+            $penghunian->tanggal_mulai
+        )->startOfDay();
+
+        $tanggalTenggat = Carbon::parse(
+            $validated['tenggat_pelunasan']
+        )->startOfDay();
+
+        if ($tanggalTenggat->lt($tanggalMulai)) {
+            return response()->json([
+                'message' => 'Tenggat tidak boleh sebelum tanggal mulai sewa.',
+                'error' => [
+                    'code' => 'INVALID_DUE_DATE',
+                ],
+            ], 422);
+        }
+
+        $penghunian->update([
+            'tenggat_pelunasan' => $tanggalTenggat->toDateString(),
+        ]);
+
+        return response()->json([
+            'message' => 'Tenggat pelunasan berhasil diubah.',
+            'data' => $penghunian->fresh()->load([
+                'kamar',
+                'penghuni',
+                'pembayaran',
+            ]),
+        ]);
+    }
+
+    /**
+     * Menghitung tenggat bulanan berikutnya.
+     */
+    public function tenggatBerikutnya(int $id)
+    {
+        $penghunian = Penghunian::find($id);
+
+        if (!$penghunian) {
+            return response()->json([
+                'message' => 'Data penghunian tidak ditemukan.',
+                'error' => [
+                    'code' => 'OCCUPANCY_NOT_FOUND',
+                ],
+            ], 404);
+        }
+
+        if ($penghunian->skema_sewa !== 'bulanan') {
+            return response()->json([
+                'message' => 'Fitur ini hanya berlaku untuk sewa bulanan.',
+                'error' => [
+                    'code' => 'INVALID_RENT_SCHEME',
+                ],
+            ], 422);
+        }
+
+        if (!$penghunian->tenggat_pelunasan) {
+            return response()->json([
+                'message' => 'Tenggat pembayaran saat ini belum tersedia.',
+                'error' => [
+                    'code' => 'DUE_DATE_NOT_SET',
+                ],
+            ], 422);
+        }
+
+        $tenggatSekarang = Carbon::parse(
+            $penghunian->tenggat_pelunasan
+        );
+
+        $tanggalBerikutnya = $tenggatSekarang
+            ->copy()
+            ->addMonthNoOverflow();
+
+        if ($tenggatSekarang->isLastOfMonth()) {
+            $tanggalBerikutnya->endOfMonth();
+        }
+
+        $penghunian->update([
+            'tenggat_pelunasan' => $tanggalBerikutnya->toDateString(),
+        ]);
+
+        return response()->json([
+            'message' => 'Tenggat berikutnya berhasil dihitung.',
+            'data' => [
+                'tenggat_sekarang' => $tenggatSekarang->toDateString(),
+                'tenggat_berikutnya' => $tanggalBerikutnya->toDateString(),
+            ],
+        ]);
+    }
+
+    /**
+     * Menyelesaikan penghunian.
+     */
+    public function selesai(int $id)
+    {
+        $hasil = DB::transaction(function () use ($id) {
+            $penghunian = Penghunian::find($id);
+
+            if (!$penghunian) {
+                return null;
+            }
+
+            Kamar::where(
+                'id_kamar',
+                $penghunian->id_kamar
+            )
+                ->lockForUpdate()
+                ->first();
+
+            $penghunian->update([
+                'status' => 'selesai',
+                'penyewa_utama' => false,
+            ]);
+
+            $penghuniAktif = Penghunian::where(
+                'id_kamar',
+                $penghunian->id_kamar
+            )
+                ->where('status', 'aktif')
+                ->orderBy('id_penghunian')
+                ->get();
+
+            if ($penghuniAktif->isEmpty()) {
+                Kamar::where(
+                    'id_kamar',
+                    $penghunian->id_kamar
+                )->update([
+                    'status' => 'kosong',
+                ]);
+            } else {
+                $adaPenyewaUtama = $penghuniAktif
+                    ->contains('penyewa_utama', true);
+
+                if (!$adaPenyewaUtama) {
+                    $penghuniAktif->first()->update([
+                        'penyewa_utama' => true,
+                    ]);
                 }
             }
 
-            // Nominal tagihan.
-            $jumlahTagihan = $skemaTersedia
-                ? (float) (
-                    $tagihan?->jumlah_tagihan
-                    ?? $utama->total_sewa
-                    ?? 0
-                )
-                : null;
+            return $penghunian->fresh()->load([
+                'kamar',
+                'penghuni',
+                'pembayaran',
+            ]);
+        });
 
-            $jumlahTerbayar = $skemaTersedia
-                ? (float) ($tagihan?->jumlah_terbayar ?? 0)
-                : null;
-
-            $sisaTagihan = $skemaTersedia
-                ? (float) (
-                    $tagihan?->sisa_tagihan
-                    ?? $jumlahTagihan
-                )
-                : null;
-
-            // Tentukan status tagihan.
-            if (!$skemaTersedia) {
-                $status = 'belum_bayar';
-            } elseif ($tagihan && $sisaTagihan <= 0) {
-                $status = 'sudah_lunas';
-            } elseif ($jumlahTerbayar > 0) {
-                $status = 'belum_lunas';
-            } else {
-                $status = 'belum_bayar';
-            }
-
-            // Tentukan jatuh tempo.
-            $jatuhTempo = $tagihan?->jatuh_tempo;
-
-            // Untuk bulanan yang sudah lunas, gunakan tenggat berikutnya.
-            if (
-                $status === 'sudah_lunas' &&
-                $utama->skema_sewa === 'bulanan'
-            ) {
-                $jatuhTempo = $utama->tenggat_pelunasan;
-            }
-
-            // Untuk tahunan yang sudah lunas, tidak ada tenggat berikutnya.
-            if (
-                $status === 'sudah_lunas' &&
-                $utama->skema_sewa === 'tahunan'
-            ) {
-                $jatuhTempo = null;
-            }
-
-            // Periksa apakah DP sudah tercatat.
-            $sudahAdaDp = Pembayaran::where(
-                'id_penghunian',
-                $utama->id_penghunian
-            )
-                ->where('jenis_pembayaran', 'dp')
-                ->where('status', '!=', 'ditolak')
-                ->exists();
-
-            // Tentukan aksi pembayaran.
-            if (!$skemaTersedia) {
-                $aksi = 'tidak_ada';
-            } elseif ($status === 'sudah_lunas') {
-                $aksi = 'tidak_ada';
-            } elseif ($sudahAdaDp) {
-                $aksi = 'bayar';
-            } else {
-                $aksi = 'catat_dp';
-            }
-
-            return [
-                'id_kamar' => $kamar->id_kamar,
-                'no_kamar' => $kamar->no_kamar,
-                'lantai' => $kamar->lantai,
-
-                'penyewa_utama' => [
-                    'id_penghuni' => $utama->id_penghuni,
-                    'nama_penghuni' =>
-                        $utama->penghuni?->nama_penghuni ?? '-',
+        if (!$hasil) {
+            return response()->json([
+                'message' => 'Data penghunian tidak ditemukan.',
+                'error' => [
+                    'code' => 'OCCUPANCY_NOT_FOUND',
                 ],
-
-                'id_penghunian' => $utama->id_penghunian,
-                'jumlah_penghuni_aktif' => $daftar->count(),
-                'jenis_tagihan' => $utama->skema_sewa,
-
-                'periode' => (
-                    $tagihan &&
-                    $tagihan->jenis_tagihan === 'bulanan' &&
-                    $tagihan->periode
-                )
-                    ? Carbon::parse($tagihan->periode)
-                        ->translatedFormat('F Y')
-                    : '-',
-
-                'jatuh_tempo' => $jatuhTempo
-                    ? Carbon::parse($jatuhTempo)->toDateString()
-                    : null,
-
-                'jumlah_tagihan' => $jumlahTagihan,
-                'jumlah_terbayar' => $jumlahTerbayar,
-                'sisa_tagihan' => $sisaTagihan,
-
-                'status_pembayaran' => $status,
-                'status_tagihan' => $status,
-
-                'id_tagihan' => $tagihan?->id_tagihan,
-                'aksi_pembayaran' => $aksi,
-
-                'riwayat_url' => '/api/pembayaran/kamar/'
-                    . $kamar->id_kamar . '/riwayat',
-            ];
-        })
-        ->filter()
-        ->values();
-
-        // Filter jenis tagihan berdasarkan parameter jenis_tagihan.
-        // Parameter skema_sewa tetap didukung untuk kompatibilitas.
-        $jenisTagihan = $validated['jenis_tagihan']
-            ?? $validated['skema_sewa']
-            ?? null;
-
-        if ($jenisTagihan !== null) {
-            $rows = $rows
-                ->where('jenis_tagihan', $jenisTagihan)
-                ->values();
+            ], 404);
         }
 
-    // Filter status tagihan.
-    // Menerima parameter status_tagihan maupun status_pembayaran.
-    $statusFilter = $validated['status_pembayaran']
-        ?? $validated['status_tagihan']
-        ?? null;
-
-    if ($statusFilter !== null && $statusFilter !== '') {
-        $rows = $rows
-            ->where('status_tagihan', $statusFilter)
-            ->values();
+        return response()->json([
+            'message' => 'Penghunian berhasil diselesaikan.',
+            'data' => $hasil,
+        ]);
     }
-
-    // Filter lantai; field lantai sudah ikut disertakan pada setiap row.
-    if (!empty($validated['lantai'])) {
-        $rows = $rows
-            ->where('lantai', (int) $validated['lantai'])
-            ->values();
-    }
-
-    // Pagination dan opsi tampilkan semua.
-    $total = $rows->count();
-    $showAll = $request->boolean('tampilkan_semua')
-        || strtolower((string) $request->input('per_page')) === 'all';
-
-    if ($showAll) {
-        $data = $rows->values();
-
-        $meta = [
-            'current_page' => 1,
-            'per_page' => 'all',
-            'total' => $total,
-            'last_page' => 1,
-            'from' => $total > 0 ? 1 : null,
-            'to' => $total > 0 ? $total : null,
-            'show_all' => true,
-        ];
-    } else {
-        $perPage = min(100, max(1, (int) $request->input('per_page', 10)));
-        $lastPage = max(1, (int) ceil($total / $perPage));
-        $page = min($lastPage, max(1, (int) $request->input('page', 1)));
-
-        $data = $rows
-            ->slice(($page - 1) * $perPage, $perPage)
-        ->values();
-
-    $meta = [
-        'current_page' => $page,
-        'per_page' => $perPage,
-        'total' => $total,
-        'last_page' => $lastPage,
-        'from' => $total > 0 ? (($page - 1) * $perPage) + 1 : null,
-        'to' => $total > 0 ? min($page * $perPage, $total) : null,
-        'show_all' => false,
-    ];
-}
-
-    return response()->json([
-        'message' => $data->isEmpty()
-            ? 'Belum ada kamar berpenghuni.'
-            : 'Daftar tagihan per kamar berhasil diambil.',
-        'data' => $data,
-        'meta' => $meta,
-    ]);
-}
-private function riwayatPembayaranQuery(
-    Request $request,
-    ?int $idKamar = null
-) {
-    $this->normalizeFilterValues($request, [
-    'periode',
-    'skema_sewa',
-    'lantai',
-    'jenis_tagihan',
-]);
-
-    $validated = $request->validate([
-        'periode' => [
-            'sometimes',
-            'nullable',
-            Rule::in([
-                'bulan_ini',
-                'bulan_lalu',
-                '6_bulan_lalu',
-                'tahun_ini',
-                'tahun_lalu',
-                '2_tahun_lalu',
-            ]),
-        ],
-
-        'skema_sewa' => [
-            'sometimes',
-            'nullable',
-            Rule::in(['bulanan', 'tahunan']),
-        ],
-
-        'lantai' => [
-            'sometimes',
-            'nullable',
-            Rule::in(['1', '2']),
-        ],
-    ]);
-
-    $query = Pembayaran::with([
-        'penghunian.penghuni',
-        'penghunian.kamar',
-        'alokasiTagihan.tagihan',
-    ]);
-
-    if ($idKamar !== null) {
-        $query->whereHas('penghunian', function ($q) use ($idKamar) {
-            $q->where('id_kamar', $idKamar);
-        });
-    }
-
-    if (!empty($validated['skema_sewa'])) {
-    $query->whereHas('penghunian', function ($q) use ($validated) {
-        $q->where('skema_sewa', $validated['skema_sewa']);
-    });
-}
-
-    if ($request->filled('jenis_tagihan')) {
-    $jenisTagihan = strtolower($request->input('jenis_tagihan'));
-
-    // Ambil pembayaran yang memiliki alokasi ke tagihan dengan jenis yang diminta.
-    $query->whereHas('alokasiTagihan.tagihan', function ($q) use ($jenisTagihan) {
-        $q->where('jenis_tagihan', $jenisTagihan);
-    });
-
-    // Muat hanya alokasi yang sesuai agar alokasi tahunan tidak ikut di response.
-    $query->with([
-        'alokasiTagihan' => function ($q) use ($jenisTagihan) {
-            $q->whereHas('tagihan', function ($tagihanQuery) use ($jenisTagihan) {
-                $tagihanQuery->where('jenis_tagihan', $jenisTagihan);
-            });
-        },
-    ]);
-}
-
-    if (!empty($validated['lantai'])) {
-        $query->whereHas('penghunian.kamar', function ($q) use ($validated) {
-            $q->where('lantai', (int) $validated['lantai']);
-        });
-    }
-
-    // Filter periode berdasarkan tanggal transaksi pembayaran.
-if (!empty($validated['periode'])) {
-    $today = Carbon::today();
-
-    switch ($validated['periode']) {
-        case 'bulan_ini':
-            $awal = $today->copy()->startOfMonth();
-            $akhir = $today->copy()->endOfMonth();
-            break;
-
-        case 'bulan_lalu':
-            $bulanLalu = $today->copy()->subMonthNoOverflow();
-            $awal = $bulanLalu->copy()->startOfMonth();
-            $akhir = $bulanLalu->copy()->endOfMonth();
-            break;
-
-            case '6_bulan_lalu':
-                $tanggal = now()->subMonthsNoOverflow(6);
-                $awal = $tanggal->copy()->startOfMonth();
-                $akhir = $tanggal->copy()->endOfMonth();
-                $query->whereBetween('tanggal_bayar', [$awal, $akhir]);
-                break;
-
-        case 'tahun_ini':
-            $awal = $today->copy()->startOfYear();
-            $akhir = $today->copy()->endOfYear();
-            break;
-
-        case 'tahun_lalu':
-            $tahunLalu = $today->copy()->subYear();
-            $awal = $tahunLalu->copy()->startOfYear();
-            $akhir = $tahunLalu->copy()->endOfYear();
-            break;
-
-        case '2_tahun_lalu':
-            $duaTahunLalu = $today->copy()->subYears(2);
-            $awal = $duaTahunLalu->copy()->startOfYear();
-            $akhir = $duaTahunLalu->copy()->endOfYear();
-            break;
-
-        default:
-            $awal = null;
-            $akhir = null;
-            break;
-    }
-
-    if ($awal && $akhir) {
-        $query->whereDate('tanggal_bayar', '>=', $awal->toDateString())
-            ->whereDate('tanggal_bayar', '<=', $akhir->toDateString());
-    }
-}
-
-    return $query;
-}
-
-    /**
-     * Riwayat pembayaran satu kamar.
-     * Termasuk penghunian lama dan seluruh penghuni kamar.
-     */
-    
-public function riwayatPerKamar(Request $request, int $id_kamar)
-{
-    $validated = $this->validateRequest(
-        $request,
-        [
-            'jenis_tagihan' => [
-                'sometimes',
-                'required',
-                Rule::in(['bulanan', 'tahunan']),
-            ],
-        ],
-        [
-            'jenis_tagihan.in' =>
-                'Jenis tagihan hanya boleh bulanan atau tahunan.',
-        ]
-    );
-
-    if ($validated instanceof \Illuminate\Http\JsonResponse) {
-        return $validated;
-    }
-
-    // Validasi ID kamar.
-    if ($id_kamar < 1) {
-        return $this->errorResponse(
-            422,
-            'ID kamar minimal 1.',
-            'VALIDATION_ERROR',
-            [
-                'id_kamar' => [
-                    'ID kamar harus berupa bilangan bulat minimal 1.',
-                ],
-            ]
-        );
-    }
-
-    $kamar = Kamar::find($id_kamar);
-
-    if (!$kamar) {
-        return $this->errorResponse(
-            404,
-            'Kamar tidak ditemukan.',
-            'NOT_FOUND'
-        );
-    }
-
-    // Ambil seluruh masa penghunian kamar.
-    $penghunianKamar = Penghunian::with('penghuni')
-        ->where('id_kamar', $id_kamar)
-        ->get();
-
-    $idPenghunian = $penghunianKamar
-        ->pluck('id_penghunian')
-        ->all();
-
-    // Tentukan penyewa utama yang masih aktif.
-    $utama = $penghunianKamar
-        ->where('status', 'aktif')
-        ->firstWhere('penyewa_utama', true);
-
-    // Jika tidak ada penanda utama, gunakan penghuni aktif
-    // apabila hanya ada satu orang.
-    if (!$utama) {
-        $penghuniAktif = $penghunianKamar
-            ->where('status', 'aktif');
-
-        if ($penghuniAktif->count() === 1) {
-            $utama = $penghuniAktif->first();
-        }
-    }
-
-    // Ambil seluruh transaksi dari seluruh masa penghunian kamar.
-    $pembayaran = Pembayaran::with([
-        'penghunian.penghuni',
-    ])
-        ->whereIn('id_penghunian', $idPenghunian)
-        ->orderByDesc('tanggal_bayar')
-        ->orderByDesc('id_pembayaran')
-        ->get();
-
-    // Ambil semua alokasi sekaligus untuk menghindari N+1 query.
-    $idPembayaran = $pembayaran
-        ->pluck('id_pembayaran')
-        ->all();
-
-    $alokasiPerPembayaran = AlokasiPembayaran::with('tagihan')
-        ->whereIn('id_pembayaran', $idPembayaran)
-        ->get()
-        ->groupBy('id_pembayaran');
-
-    $dataPembayaran = $pembayaran->map(function ($item) use (
-        $alokasiPerPembayaran,
-        $kamar
-    ) {
-        $alokasi = $alokasiPerPembayaran->get(
-            $item->id_pembayaran,
-            collect()
-        );
-
-        $daftarAlokasi = $alokasi->map(function ($itemAlokasi) {
-            $tagihan = $itemAlokasi->tagihan;
-
-            return [
-                'id_tagihan' => $tagihan?->id_tagihan,
-
-                'periode' => $tagihan?->periode
-                    ? Carbon::parse($tagihan->periode)->toDateString()
-                    : 'Tahunan',
-
-                'jumlah_dialokasikan' =>
-                    (float) $itemAlokasi->jumlah_dialokasikan,
-            ];
-        })->values();
-
-        // Periode transaksi hanya diisi jika tepat satu
-        // alokasi tagihan memiliki periode yang jelas.
-        $periodeAlokasi = $alokasi
-            ->map(function ($itemAlokasi) {
-                return $itemAlokasi->tagihan?->periode
-                    ? Carbon::parse(
-                        $itemAlokasi->tagihan->periode
-                    )->toDateString()
-                    : null;
-            })
-            ->filter()
-            ->unique()
-            ->values();
-
-        $periode = $alokasi->count() === 1 &&
-            $periodeAlokasi->count() === 1
-                ? $periodeAlokasi->first()
-                : null;
-
-        $penghunian = $item->penghunian;
-
-        return [
-            'id_pembayaran' => $item->id_pembayaran,
-            'id_penghunian' => $item->id_penghunian,
-
-            'nama_penghuni' =>
-                $penghunian?->penghuni?->nama_penghuni ?? '-',
-
-            'no_kamar' => $kamar->no_kamar,
-
-            'periode' => $periode,
-
-            'jumlah_dibayar' => (float) $item->jumlah,
-
-            'tanggal_bayar' => $item->tanggal_bayar
-                ? Carbon::parse($item->tanggal_bayar)->toDateString()
-                : $item->created_at?->toDateString(),
-
-            'metode_pembayaran' =>
-                $item->metode_pembayaran ?? '-',
-
-            'alokasi_tagihan' => $daftarAlokasi,
-        ];
-    })->values();
-
-    return response()->json([
-        'message' => $dataPembayaran->isEmpty()
-            ? 'Belum ada pembayaran.'
-            : 'Riwayat pembayaran kamar berhasil diambil.',
-
-        'data' => [
-            'id_kamar' => $kamar->id_kamar,
-            'no_kamar' => $kamar->no_kamar,
-
-            'penyewa_utama' =>
-                $utama?->penghuni?->nama_penghuni,
-
-            'pembayaran' => $dataPembayaran,
-        ],
-    ]);
-}
-
-    public function riwayat(Request $request)
-    {
-        $this->normalizeFilterValues($request, [
-            'jenis_tagihan',
-            'periode',
-            'skema_sewa',
-            'lantai',
-]);
-    
-    $validated = $request->validate([
-    'jenis_tagihan' => [
-        'sometimes',
-        'nullable',
-        Rule::in(['bulanan', 'tahunan']),
-    ],
-]);
-    
-
-    $request->validate([
-        'page' => ['sometimes', 'integer', 'min:1'],
-        'per_page' => ['sometimes', 'regex:/^(all|[1-9][0-9]*)$/i'],
-        'tampilkan_semua' => ['sometimes', 'boolean'],
-    ]);
-
-    $query = $this->riwayatPembayaranQuery($request);
-
-    // Urutkan pembayaran terbaru terlebih dahulu.
-    $query->orderByDesc('tanggal_bayar')
-        ->orderByDesc('id_pembayaran');
-
-    $showAll = $request->boolean('tampilkan_semua')
-        || strtolower((string) $request->input('per_page')) === 'all';
-
-    if ($showAll) {
-        $pembayaran = $query->get();
-        $total = $pembayaran->count();
-
-        $meta = [
-            'current_page' => 1,
-            'per_page' => 'all',
-            'total' => $total,
-            'last_page' => 1,
-            'from' => $total > 0 ? 1 : null,
-            'to' => $total > 0 ? $total : null,
-            'show_all' => true,
-        ];
-    } else {
-        $perPage = min(100, max(1, (int) $request->input('per_page', 10)));
-        $paginator = $query->paginate(
-            $perPage,
-            ['*'],
-            'page',
-            max(1, (int) $request->input('page', 1))
-        );
-
-        $pembayaran = collect($paginator->items());
-
-        $meta = [
-            'current_page' => $paginator->currentPage(),
-            'per_page' => $paginator->perPage(),
-            'total' => $paginator->total(),
-            'last_page' => max(1, $paginator->lastPage()),
-            'from' => $paginator->firstItem(),
-            'to' => $paginator->lastItem(),
-            'show_all' => false,
-        ];
-    }
-
-    $data = $this->formatRiwayatPembayaran($pembayaran);
-
-    return response()->json([
-        'message' => $data->isEmpty()
-            ? 'Belum ada pembayaran.'
-            : 'Riwayat pembayaran berhasil diambil.',
-        'data' => $data,
-        'meta' => $meta,
-    ]);
-}
-
-    private function formatRiwayatPembayaran(Collection $pembayaran): Collection
-{
-    return $pembayaran->map(function ($item) {
-        $penghunian = $item->penghunian;
-        $penghuni = $penghunian?->penghuni;
-        $kamar = $penghunian?->kamar;
-
-        $alokasi = $item->alokasiTagihan ?? collect();
-
-        $daftarAlokasi = $alokasi->map(function ($itemAlokasi) {
-            $tagihan = $itemAlokasi->tagihan;
-
-            return [
-                'id_tagihan' => $tagihan?->id_tagihan,
-                'periode' => $tagihan?->periode
-                    ? Carbon::parse($tagihan->periode)->toDateString()
-                    : 'Tahunan',
-                'jumlah_dialokasikan' =>
-                    (float) $itemAlokasi->jumlah_dialokasikan,
-            ];
-        })->values();
-
-        $periodeAlokasi = $alokasi
-            ->map(fn ($itemAlokasi) => $itemAlokasi->tagihan?->periode)
-            ->filter()
-            ->map(fn ($periode) => Carbon::parse($periode)->toDateString())
-            ->unique()
-            ->values();
-
-        $periode = $alokasi->count() === 1 && $periodeAlokasi->count() === 1
-            ? $periodeAlokasi->first()
-            : ($item->periode_tagihan
-                ? Carbon::parse($item->periode_tagihan)->toDateString()
-                : null);
-
-        return [
-            'id_pembayaran' => $item->id_pembayaran,
-            'id_penghunian' => $item->id_penghunian,
-            'nama_penghuni' => $penghuni?->nama_penghuni ?? '-',
-            'no_kamar' => $kamar?->no_kamar ?? '-',
-            'lantai' => $kamar?->lantai,
-            'jenis_pembayaran' => $item->jenis_pembayaran,
-            'periode' => $periode,
-            'jumlah_dibayar' => (float) $item->jumlah,
-            'tanggal_bayar' => $item->tanggal_bayar
-                ? Carbon::parse($item->tanggal_bayar)->toDateString()
-                : $item->created_at?->toDateString(),
-            'metode_pembayaran' => $item->metode_pembayaran ?? '-',
-            'status' => $item->status,
-            'alokasi_tagihan' => $daftarAlokasi,
-        ];
-    })->values();
-}
-
 }
