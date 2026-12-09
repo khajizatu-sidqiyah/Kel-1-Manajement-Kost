@@ -1345,14 +1345,23 @@ public function perKamar(Request $request)
     // Ambil penghunian aktif dan relasinya dalam query terpisah yang tetap
     // dibatasi jumlahnya oleh eager loading.
     $penghunianAktif = Penghunian::query()
-        ->with([
-            'kamar',
-            'penghuni',
-        ])
-        ->where('status', 'aktif')
-        ->orderBy('id_kamar')
-        ->orderBy('id_penghunian')
-        ->get();
+    ->select([
+        'id_penghunian',
+        'id_kamar',
+        'id_penghuni',
+        'status',
+        'penyewa_utama',
+        'skema_sewa',
+        'total_sewa',
+    ])
+    ->with([
+        'kamar:id_kamar,no_kamar,lantai',
+        'penghuni:id_penghuni,nama_penghuni',
+    ])
+    ->where('status', 'aktif')
+    ->orderBy('id_kamar')
+    ->orderBy('id_penghunian')
+    ->get();
 
     $idPenghunianAktif = $penghunianAktif
         ->pluck('id_penghunian')
@@ -1362,13 +1371,23 @@ public function perKamar(Request $request)
     // Ambil seluruh tagihan untuk penghunian aktif sekaligus.
     // Sebelumnya query tagihan dijalankan 1-2 kali untuk setiap kamar.
     $tagihanByPenghunian = $idPenghunianAktif->isEmpty()
-        ? collect()
-        : Tagihan::query()
-            ->whereIn('id_penghunian', $idPenghunianAktif)
-            ->orderBy('jatuh_tempo')
-            ->orderBy('id_tagihan')
-            ->get()
-            ->groupBy('id_penghunian');
+    ? collect()
+    : Tagihan::query()
+        ->select([
+            'id_tagihan',
+            'id_penghunian',
+            'jenis_tagihan',
+            'periode',
+            'jatuh_tempo',
+            'jumlah_tagihan',
+            'jumlah_terbayar',
+            'sisa_tagihan',
+        ])
+        ->whereIn('id_penghunian', $idPenghunianAktif)
+        ->orderBy('jatuh_tempo')
+        ->orderBy('id_tagihan')
+        ->get()
+        ->groupBy('id_penghunian');
 
     // Ambil daftar penghunian yang sudah memiliki DP sekaligus.
     // Status ditolak tetap tidak dianggap sebagai DP yang sudah tercatat,
@@ -1727,10 +1746,24 @@ private function riwayatPembayaranQuery(
         ],
     ]);
 
-    $query = Pembayaran::with([
-        'penghunian.penghuni',
-        'penghunian.kamar',
-        'alokasiTagihan.tagihan',
+    $query = Pembayaran::query()
+    ->select([
+        'id_pembayaran',
+        'id_penghunian',
+        'jenis_pembayaran',
+        'tanggal_bayar',
+        'periode_tagihan',
+        'jumlah',
+        'metode_pembayaran',
+        'status',
+        'created_at',
+    ])
+    ->with([
+        'penghunian:id_penghunian,id_penghuni,id_kamar',
+        'penghunian.penghuni:id_penghuni,nama_penghuni',
+        'penghunian.kamar:id_kamar,no_kamar,lantai',
+        'alokasiTagihan:id_alokasi,id_pembayaran,id_tagihan,jumlah_dialokasikan',
+        'alokasiTagihan.tagihan:id_tagihan,periode',
     ]);
 
     if ($idKamar !== null) {
