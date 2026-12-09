@@ -16,13 +16,14 @@ class Kamar extends Model
     }
 
     protected $fillable = [
+        'id_kost',
         'no_kamar',
+        'lantai',
         'tipe_kamar',
         'harga',
         'harga_tahunan',
         'harga_tahunan_1_orang',
         'harga_tahunan_2_orang',
         'status',
-        'id_kost',
     ];
 }
