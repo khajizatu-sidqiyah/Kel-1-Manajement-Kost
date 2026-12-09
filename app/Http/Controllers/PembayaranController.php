@@ -69,6 +69,29 @@ class PembayaranController extends Controller
     ];
 }
 
+    private function attachJenisTagihan(Pembayaran $pembayaran): Pembayaran
+    {
+        $skemaRaw = $pembayaran->penghunian?->skema_sewa;
+
+        if (empty($skemaRaw)) {
+            $skemaRaw = $pembayaran->alokasiTagihan
+                ->map(fn ($alokasi) => $alokasi->tagihan?->jenis_tagihan)
+                ->filter()
+                ->unique()
+                ->first();
+        }
+
+        $skemaNormalized = $skemaRaw ? strtolower(trim((string) $skemaRaw)) : null;
+        $skemaLabel = $skemaNormalized ? ucfirst($skemaNormalized) : null;
+
+        $pembayaran->setAttribute('skema_sewa', $skemaNormalized);
+        $pembayaran->setAttribute('skemaSewa', $skemaNormalized);
+        $pembayaran->setAttribute('jenis_tagihan', $skemaLabel);
+        $pembayaran->setAttribute('jenisTagihan', $skemaLabel);
+
+        return $pembayaran;
+    }
+
     /**
     * Pilihan "semua" dan string kosong berarti tidak memakai filter.
     */
@@ -146,6 +169,7 @@ class PembayaranController extends Controller
     $query = Pembayaran::with([
         'penghunian.kamar',
         'penghunian.penghuni',
+        'alokasiTagihan.tagihan',
     ]);
 
 
@@ -229,7 +253,8 @@ class PembayaranController extends Controller
             || strtolower((string) $request->input('per_page')) === 'all';
 
         if ($showAll) {
-            $rows = $baseQuery->get();
+            $rows = $baseQuery->get()
+                ->map(fn ($item) => $this->attachJenisTagihan($item));
             $total = $rows->count();
 
             $pagination = [
@@ -253,7 +278,9 @@ class PembayaranController extends Controller
                 $page
             );
 
-            $rows = $paginator->items();
+            $rows = collect($paginator->items())
+                ->map(fn ($item) => $this->attachJenisTagihan($item))
+                ->all();
 
             $pagination = [
                 'total' => $paginator->total(),
@@ -281,6 +308,7 @@ class PembayaranController extends Controller
         $pembayaran = Pembayaran::with([
             'penghunian.kamar',
             'penghunian.penghuni',
+            'alokasiTagihan.tagihan',
         ])->find($id);
 
         if (!$pembayaran) {
@@ -290,6 +318,8 @@ class PembayaranController extends Controller
                 'NOT_FOUND'
             );
         }
+
+        $pembayaran = $this->attachJenisTagihan($pembayaran);
 
         return response()->json([
             'message' => 'Detail pembayaran berhasil diambil.',
@@ -1311,8 +1341,6 @@ public function perKamar(Request $request)
         ],
     ]);
 
-    $tagihanService = app(TagihanService::class);
-
     // Ambil seluruh penghunian aktif beserta relasinya.
     $penghunianAktif = Penghunian::with([
         'kamar',
@@ -1323,7 +1351,7 @@ public function perKamar(Request $request)
 
         $rows = $penghunianAktif
         ->groupBy('id_kamar')
-        ->map(function ($daftar) use ($tagihanService) {
+        ->map(function ($daftar) {
 
             $penghunianPertama = $daftar->first();
             $kamar = $penghunianPertama->kamar;
