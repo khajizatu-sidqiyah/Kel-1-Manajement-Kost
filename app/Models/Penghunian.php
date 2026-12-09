@@ -47,17 +47,21 @@ class Penghunian extends Model
      */
     public function getKamarSudahAdaDpAttribute(): bool
     {
-        $idPenghunianAktif = self::where(
-            'id_kamar',
-            $this->id_kamar
-        )
-            ->where('status', 'aktif')
-            ->pluck('id_penghunian');
+        // Controller dapat mengirim hasil EXISTS sebagai atribut SQL.
+        // Dengan begitu serialisasi banyak penghunian tidak menjalankan
+        // query tambahan untuk setiap baris.
+        if (array_key_exists('kamar_sudah_ada_dp', $this->attributes)) {
+            return (bool) $this->attributes['kamar_sudah_ada_dp'];
+        }
 
-        return Pembayaran::whereIn(
-            'id_penghunian',
-            $idPenghunianAktif
-        )
+        // Fallback untuk pemanggilan model dari alur lain.
+        $idPenghunianAktif = self::query()
+            ->where('id_kamar', $this->id_kamar)
+            ->where('status', 'aktif')
+            ->select('id_penghunian');
+
+        return Pembayaran::query()
+            ->whereIn('id_penghunian', $idPenghunianAktif)
             ->where('jenis_pembayaran', 'dp')
             ->exists();
     }
@@ -100,8 +104,24 @@ class Penghunian extends Model
 
     public function getTotalTerbayarAttribute()
     {
-        return (float) $this->pembayaranTerverifikasi()
-            ->sum('jumlah');
+        // Memakai hasil withSum bila controller sudah menyiapkannya.
+        if (array_key_exists(
+            'pembayaran_terverifikasi_sum_jumlah',
+            $this->attributes
+        )) {
+            return (float) (
+                $this->attributes['pembayaran_terverifikasi_sum_jumlah'] ?? 0
+            );
+        }
+
+        // Jika relasi sudah dimuat, hitung dari collection tanpa query baru.
+        if ($this->relationLoaded('pembayaran')) {
+            return (float) $this->pembayaran
+                ->where('status', 'terverifikasi')
+                ->sum('jumlah');
+        }
+
+        return (float) $this->pembayaranTerverifikasi()->sum('jumlah');
     }
 
     public function getSisaTagihanAttribute()
