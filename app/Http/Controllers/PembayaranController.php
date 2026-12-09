@@ -1312,49 +1312,52 @@ public function perKamar(Request $request)
         ],
     ]);
 
-    $tagihanService = app(TagihanService::class);
-
-    // Ambil seluruh penghunian aktif beserta relasinya.
-    $penghunianAktif = Penghunian::with([
-        'kamar',
-        'penghuni',
-    ])
+    // Ambil penghunian aktif dan relasinya dalam query terpisah yang tetap
+    // dibatasi jumlahnya oleh eager loading.
+    $penghunianAktif = Penghunian::query()
+        ->with([
+            'kamar',
+            'penghuni',
+        ])
         ->where('status', 'aktif')
+        ->orderBy('id_kamar')
+        ->orderBy('id_penghunian')
         ->get();
 
-    // Ambil seluruh ID penghunian aktif.
     $idPenghunianAktif = $penghunianAktif
         ->pluck('id_penghunian')
         ->unique()
         ->values();
 
-    // Ambil seluruh tagihan sekaligus.
-    $tagihanPerPenghunian = Tagihan::whereIn(
-        'id_penghunian',
-        $idPenghunianAktif
-    )
-        ->orderBy('jatuh_tempo')
-        ->orderBy('id_tagihan')
-        ->get()
-        ->groupBy('id_penghunian');
+    // Ambil seluruh tagihan untuk penghunian aktif sekaligus.
+    // Sebelumnya query tagihan dijalankan 1-2 kali untuk setiap kamar.
+    $tagihanByPenghunian = $idPenghunianAktif->isEmpty()
+        ? collect()
+        : Tagihan::query()
+            ->whereIn('id_penghunian', $idPenghunianAktif)
+            ->orderBy('jatuh_tempo')
+            ->orderBy('id_tagihan')
+            ->get()
+            ->groupBy('id_penghunian');
 
-    // Ambil seluruh ID penghunian yang sudah memiliki DP.
-    $penghunianSudahDp = Pembayaran::whereIn(
-        'id_penghunian',
-        $idPenghunianAktif
-    )
-        ->where('jenis_pembayaran', 'dp')
-        ->where('status', '!=', 'ditolak')
-        ->distinct()
-        ->pluck('id_penghunian')
-        ->flip();
+    // Ambil daftar penghunian yang sudah memiliki DP sekaligus.
+    // Status ditolak tetap tidak dianggap sebagai DP yang sudah tercatat,
+    // sama seperti perilaku endpoint sebelumnya.
+    $penghunianDenganDp = $idPenghunianAktif->isEmpty()
+        ? collect()
+        : Pembayaran::query()
+            ->whereIn('id_penghunian', $idPenghunianAktif)
+            ->where('jenis_pembayaran', 'dp')
+            ->where('status', '!=', 'ditolak')
+            ->distinct()
+            ->pluck('id_penghunian');
 
-        $rows = $penghunianAktif->groupBy('id_kamar')
-            ->map(function ($daftar) use (
-                $tagihanService,
-                $tagihanPerPenghunian,
-                $penghunianSudahDp
-            ) {
+    $rows = $penghunianAktif
+        ->groupBy('id_kamar')
+        ->map(function ($daftar) use (
+            $tagihanByPenghunian,
+            $penghunianDenganDp
+        ) {
 
             $penghunianPertama = $daftar->first();
             $kamar = $penghunianPertama->kamar;
@@ -1409,23 +1412,25 @@ public function perKamar(Request $request)
                 true
             );
 
-        $tagihan = null;
+            $tagihan = null;
 
-        if ($skemaTersedia) {
-            $daftarTagihan = $tagihanPerPenghunian->get(
-                $utama->id_penghunian,
-                collect()
-            );
+            if ($skemaTersedia) {
+                $daftarTagihan = $tagihanByPenghunian->get(
+                    $utama->id_penghunian,
+                    collect()
+                );
 
-            // Ambil tagihan tertua yang masih memiliki sisa.
-            $tagihan = $daftarTagihan
-                ->first(fn ($item) => (float) $item->sisa_tagihan > 0);
+                // Daftar sudah diurutkan dari jatuh tempo terlama.
+                // Ambil tagihan tertua yang masih memiliki sisa.
+                $tagihan = $daftarTagihan->first(
+                    fn ($item) => (float) $item->sisa_tagihan > 0
+                );
 
-            // Jika seluruh tagihan lunas, ambil tagihan terakhir.
-            if (!$tagihan) {
-                $tagihan = $daftarTagihan->last();
+                // Jika semuanya lunas, gunakan tagihan terakhir.
+                if (!$tagihan) {
+                    $tagihan = $daftarTagihan->last();
+                }
             }
-        }
 
             // Nominal tagihan.
             $jumlahTagihan = $skemaTersedia
@@ -1518,7 +1523,7 @@ public function perKamar(Request $request)
             }
 
             // Periksa apakah DP sudah tercatat.
-            $sudahAdaDp = $penghunianSudahDp->has(
+            $sudahAdaDp = $penghunianDenganDp->contains(
                 $utama->id_penghunian
             );
 

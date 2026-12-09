@@ -37,6 +37,5 @@ class Kamar extends Model
         'harga_tahunan_2_orang',
         'status',
         'id_kost',
-        'lantai',
     ];
 }
