@@ -46,8 +46,8 @@ const lantaiDariNomor = (no) => { const n = Number(no); return n >= 1 && n <= 9 
 // Ubah satu baris dari BE ke bentuk yang dipakai tampilan.
 function normalizeRoom(k) {
   const no = String(k.no_kamar ?? "");
-  const aktif = Array.isArray(k.penghunian_aktif) ? k.penghunian_aktif : [];
-  const nama = aktif.map((p) => p.penghuni?.nama_penghuni).filter(Boolean);
+  const aktif = Array.isArray(k.penghuni_aktif) ? k.penghuni_aktif : Array.isArray(k.penghunian_aktif) ? k.penghunian_aktif : [];
+  const nama = aktif.map((p) => p.nama_penghuni || p.penghuni?.nama_penghuni).filter(Boolean);
   const mulai = aktif.map((p) => String(p.tanggal_mulai || "").slice(0, 10)).filter(Boolean).sort()[0];
   return {
     id: k.id_kamar ?? k.id,

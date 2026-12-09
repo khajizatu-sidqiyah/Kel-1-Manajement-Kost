@@ -174,7 +174,7 @@
 
   // per_page=all wajib: tanpa itu BE hanya mengirim 10 data pertama
   async function muatPenghunian(signal) {
-    const d = (await getJson("/api/penghunian?per_page=all", signal)).data;
+    const d = (await getJson("/api/penghunian?per_page=all&include_pembayaran=1", signal)).data;
     if (!Array.isArray(d)) throw new Error("Format data tidak dikenali");
     return d.map(normalize);
   }
