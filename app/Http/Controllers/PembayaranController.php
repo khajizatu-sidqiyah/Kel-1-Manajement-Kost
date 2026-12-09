@@ -69,6 +69,29 @@ class PembayaranController extends Controller
     ];
 }
 
+    private function attachJenisTagihan(Pembayaran $pembayaran): Pembayaran
+    {
+        $skemaRaw = $pembayaran->penghunian?->skema_sewa;
+
+        if (empty($skemaRaw)) {
+            $skemaRaw = $pembayaran->alokasiTagihan
+                ->map(fn ($alokasi) => $alokasi->tagihan?->jenis_tagihan)
+                ->filter()
+                ->unique()
+                ->first();
+        }
+
+        $skemaNormalized = $skemaRaw ? strtolower(trim((string) $skemaRaw)) : null;
+        $skemaLabel = $skemaNormalized ? ucfirst($skemaNormalized) : null;
+
+        $pembayaran->setAttribute('skema_sewa', $skemaNormalized);
+        $pembayaran->setAttribute('skemaSewa', $skemaNormalized);
+        $pembayaran->setAttribute('jenis_tagihan', $skemaLabel);
+        $pembayaran->setAttribute('jenisTagihan', $skemaLabel);
+
+        return $pembayaran;
+    }
+
     /**
     * Pilihan "semua" dan string kosong berarti tidak memakai filter.
     */
@@ -146,6 +169,7 @@ class PembayaranController extends Controller
     $query = Pembayaran::with([
         'penghunian.kamar',
         'penghunian.penghuni',
+        'alokasiTagihan.tagihan',
     ]);
 
 
@@ -229,7 +253,8 @@ class PembayaranController extends Controller
             || strtolower((string) $request->input('per_page')) === 'all';
 
         if ($showAll) {
-            $rows = $baseQuery->get();
+            $rows = $baseQuery->get()
+                ->map(fn ($item) => $this->attachJenisTagihan($item));
             $total = $rows->count();
 
             $pagination = [
@@ -253,7 +278,9 @@ class PembayaranController extends Controller
                 $page
             );
 
-            $rows = $paginator->items();
+            $rows = collect($paginator->items())
+                ->map(fn ($item) => $this->attachJenisTagihan($item))
+                ->all();
 
             $pagination = [
                 'total' => $paginator->total(),
@@ -281,6 +308,7 @@ class PembayaranController extends Controller
         $pembayaran = Pembayaran::with([
             'penghunian.kamar',
             'penghunian.penghuni',
+            'alokasiTagihan.tagihan',
         ])->find($id);
 
         if (!$pembayaran) {
@@ -290,6 +318,8 @@ class PembayaranController extends Controller
                 'NOT_FOUND'
             );
         }
+
+        $pembayaran = $this->attachJenisTagihan($pembayaran);
 
         return response()->json([
             'message' => 'Detail pembayaran berhasil diambil.',
@@ -1713,81 +1743,66 @@ private function riwayatPembayaranQuery(
     $query->whereHas('penghunian', function ($q) use ($validated) {
         $q->where('skema_sewa', $validated['skema_sewa']);
     });
-}
 
     if ($request->filled('jenis_tagihan')) {
-    $jenisTagihan = strtolower($request->input('jenis_tagihan'));
+    $jenisTagihan = strtolower((string) $request->input('jenis_tagihan'));
 
-    // Ambil pembayaran yang memiliki alokasi ke tagihan dengan jenis yang diminta.
     $query->whereHas('alokasiTagihan.tagihan', function ($q) use ($jenisTagihan) {
         $q->where('jenis_tagihan', $jenisTagihan);
-    });
-
-    // Muat hanya alokasi yang sesuai agar alokasi tahunan tidak ikut di response.
-    $query->with([
+    })->with([
         'alokasiTagihan' => function ($q) use ($jenisTagihan) {
             $q->whereHas('tagihan', function ($tagihanQuery) use ($jenisTagihan) {
                 $tagihanQuery->where('jenis_tagihan', $jenisTagihan);
-            });
+            })->with('tagihan');
         },
     ]);
 }
 
-    if (!empty($validated['lantai'])) {
-        $query->whereHas('penghunian.kamar', function ($q) use ($validated) {
-            $q->where('lantai', (int) $validated['lantai']);
-        });
-    }
-
-    // Filter periode berdasarkan tanggal transaksi pembayaran.
 if (!empty($validated['periode'])) {
     $today = Carbon::today();
+    $awal = null;
+    $akhir = null;
 
     switch ($validated['periode']) {
         case 'bulan_ini':
-            $awal = $today->copy()->startOfMonth();
-            $akhir = $today->copy()->endOfMonth();
+            $awal = $today->copy()->startOfMonth()->toDateString();
+            $akhir = $today->copy()->endOfMonth()->toDateString();
             break;
 
         case 'bulan_lalu':
             $bulanLalu = $today->copy()->subMonthNoOverflow();
-            $awal = $bulanLalu->copy()->startOfMonth();
-            $akhir = $bulanLalu->copy()->endOfMonth();
+            $awal = $bulanLalu->copy()->startOfMonth()->toDateString();
+            $akhir = $bulanLalu->copy()->endOfMonth()->toDateString();
             break;
 
-            case '6_bulan_lalu':
-                $tanggal = now()->subMonthsNoOverflow(6);
-                $awal = $tanggal->copy()->startOfMonth();
-                $akhir = $tanggal->copy()->endOfMonth();
-                $query->whereBetween('tanggal_bayar', [$awal, $akhir]);
-                break;
+        case '6_bulan_lalu':
+            $tanggal = $today->copy()->subMonthsNoOverflow(6);
+            $awal = $tanggal->copy()->startOfMonth()->toDateString();
+            $akhir = $tanggal->copy()->endOfMonth()->toDateString();
+            break;
 
         case 'tahun_ini':
-            $awal = $today->copy()->startOfYear();
-            $akhir = $today->copy()->endOfYear();
+            $awal = $today->copy()->startOfYear()->toDateString();
+            $akhir = $today->copy()->endOfYear()->toDateString();
             break;
 
         case 'tahun_lalu':
             $tahunLalu = $today->copy()->subYear();
-            $awal = $tahunLalu->copy()->startOfYear();
-            $akhir = $tahunLalu->copy()->endOfYear();
+            $awal = $tahunLalu->copy()->startOfYear()->toDateString();
+            $akhir = $tahunLalu->copy()->endOfYear()->toDateString();
             break;
 
         case '2_tahun_lalu':
             $duaTahunLalu = $today->copy()->subYears(2);
-            $awal = $duaTahunLalu->copy()->startOfYear();
-            $akhir = $duaTahunLalu->copy()->endOfYear();
-            break;
-
-        default:
-            $awal = null;
-            $akhir = null;
+            $awal = $duaTahunLalu->copy()->startOfYear()->toDateString();
+            $akhir = $duaTahunLalu->copy()->endOfYear()->toDateString();
             break;
     }
 
     if ($awal && $akhir) {
-        $query->whereDate('tanggal_bayar', '>=', $awal->toDateString())
-            ->whereDate('tanggal_bayar', '<=', $akhir->toDateString());
+        $query->whereBetween('tanggal_bayar', [$awal, $akhir]);
+    }
+    
     }
 }
 
