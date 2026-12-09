@@ -174,7 +174,7 @@
 
   // per_page=all wajib: tanpa itu BE hanya mengirim 10 data pertama
   async function muatPenghunian(signal) {
-    const d = (await getJson("/api/penghunian?per_page=all", signal)).data;
+    const d = (await getJson("/api/penghunian?per_page=all&include_pembayaran=1", signal)).data;
     if (!Array.isArray(d)) throw new Error("Format data tidak dikenali");
     return d.map(normalize);
   }
@@ -257,15 +257,25 @@
      Render: ringkasan, tabel
   --------------------------------------------------------- */
   // tagihan === null saat memuat / galat: tampilkan "-" supaya tidak ada angka kosong (Rp 0, 0%)
-  function renderStats(tagihan) {
-    const kartu = (ico, lbl, val, sub) => `<div class="pb-stat"><span class="ico">${ic(ico)}</span><span class="lbl">${lbl}</span><span class="val">${val}</span>${sub}</div>`;
-    if (!tagihan) {
-      const kosong = '<span class="sub">&nbsp;</span>';
-      $("pb-stats").innerHTML =
-        kartu("doc", "Total Tagihan Bulan Ini", "-", kosong) + kartu("bag", "Total Pembayaran Masuk", "-", kosong) +
-        kartu("clock", "Tagihan Belum Dibayar", "-", kosong) + kartu("trend", "Tingkat Pembayaran", "-", kosong);
-      return;
-    }
+  
+  // tagihan === "memuat" -> sedang loading; null -> galat; array -> data siap
+function renderStats(tagihan) {
+  const kartu = (ico, lbl, val, sub, cls = "") =>
+    `<div class="pb-stat"><span class="ico">${ic(ico)}</span><span class="lbl">${lbl}</span><span class="val${cls}">${val}</span>${sub}</div>`;
+
+  if (!tagihan || tagihan === "memuat") {
+    const kosong = '<span class="sub">&nbsp;</span>';
+    const memuat = tagihan === "memuat";
+    const v = memuat ? "Memuat…" : "-";
+    const c = memuat ? " is-loading" : "";
+    $("pb-stats").innerHTML =
+      kartu("doc", "Total Tagihan Bulan Ini", v, kosong, c) +
+      kartu("bag", "Total Pembayaran Masuk", v, kosong, c) +
+      kartu("clock", "Tagihan Belum Dibayar", v, kosong, c) +
+      kartu("trend", "Tingkat Pembayaran", v, kosong, c);
+    return;
+  }
+  
     const total = tagihan.reduce((s, t) => s + num(t.jumlah), 0);
     const masuk = tagihan.reduce((s, t) => s + Math.min(num(t.terbayar), num(t.jumlah)), 0);
     const belum = tagihan.filter((t) => t.status !== "sudah_lunas" && t.jumlah != null);
@@ -322,7 +332,7 @@
   function render() {
     const box = $("pb-state");
     const memuat = state.loading || state.listLoading;
-    renderStats(state.loading || state.error ? null : data.stat);
+    renderStats(state.loading ? "memuat" : state.error ? null : data.stat);
     $("pb-head").innerHTML = HEAD[state.tab];
     const gagal = memuat || !!state.error;
     const list = gagal ? [] : filtered(); state.view = list;

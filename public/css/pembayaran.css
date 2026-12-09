@@ -433,3 +433,14 @@
 .pf-btn--primary { border: 1px solid var(--pb-green-900); background: var(--pb-green-900); color: #fff; }
 .pf-btn--primary:hover { background: #0E533C; }
 @media (max-width: 599px) { .pb .fp-panel { width: 100%; max-width: none; } }
+
+/* Kartu ringkasan: teks "Memuat…" saat data belum siap */
+.pb-stat .val.is-loading {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--pb-s400);
+  line-height: 1.2;
+  min-height: 26px;           /* sama dengan tinggi angka (22px × 1.2) supaya kartu tidak bergeser */
+  display: flex;
+  align-items: center;
+}
