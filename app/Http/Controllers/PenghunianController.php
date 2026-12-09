@@ -9,7 +9,7 @@ use App\Models\Pembayaran;
 use App\Services\TagihanService;
 use App\Models\PengaturanSewa;
 use Carbon\Carbon;
-use Illuminate\Http\Request;$query = Penghunian::query()
+use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\Rule;
