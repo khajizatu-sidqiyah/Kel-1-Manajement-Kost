@@ -1279,7 +1279,6 @@ public function perKamar(Request $request)
                 'belum_bayar',
                 'belum_lunas',
                 'sudah_lunas',
-                'terlambat',
             ]),
         ],
 
@@ -1322,39 +1321,9 @@ public function perKamar(Request $request)
         ->where('status', 'aktif')
         ->get();
 
-    // Ambil seluruh ID penghunian aktif.
-    $idPenghunianAktif = $penghunianAktif
-        ->pluck('id_penghunian')
-        ->unique()
-        ->values();
-
-    // Ambil seluruh tagihan sekaligus.
-    $tagihanPerPenghunian = Tagihan::whereIn(
-        'id_penghunian',
-        $idPenghunianAktif
-    )
-        ->orderBy('jatuh_tempo')
-        ->orderBy('id_tagihan')
-        ->get()
-        ->groupBy('id_penghunian');
-
-    // Ambil seluruh ID penghunian yang sudah memiliki DP.
-    $penghunianSudahDp = Pembayaran::whereIn(
-        'id_penghunian',
-        $idPenghunianAktif
-    )
-        ->where('jenis_pembayaran', 'dp')
-        ->where('status', '!=', 'ditolak')
-        ->distinct()
-        ->pluck('id_penghunian')
-        ->flip();
-
-        $rows = $penghunianAktif->groupBy('id_kamar')
-            ->map(function ($daftar) use (
-                $tagihanService,
-                $tagihanPerPenghunian,
-                $penghunianSudahDp
-            ) {
+        $rows = $penghunianAktif
+        ->groupBy('id_kamar')
+        ->map(function ($daftar) use ($tagihanService) {
 
             $penghunianPertama = $daftar->first();
             $kamar = $penghunianPertama->kamar;
@@ -1394,7 +1363,7 @@ public function perKamar(Request $request)
                     'jumlah_tagihan' => null,
                     'jumlah_terbayar' => null,
                     'sisa_tagihan' => null,
-                    'status_tagihan' => null,
+                    'status_tagihan' => 'belum_bayar',
                     'id_tagihan' => null,
                     'aksi_pembayaran' => 'tidak_ada',
                     'riwayat_url' => '/api/pembayaran/kamar/'
@@ -1409,23 +1378,30 @@ public function perKamar(Request $request)
                 true
             );
 
-        $tagihan = null;
+            $tagihan = null;
 
-        if ($skemaTersedia) {
-            $daftarTagihan = $tagihanPerPenghunian->get(
-                $utama->id_penghunian,
-                collect()
-            );
+            if ($skemaTersedia) {
+                // Ambil tagihan tertua yang masih memiliki sisa.
+                $tagihan = Tagihan::where(
+                    'id_penghunian',
+                    $utama->id_penghunian
+                )
+                    ->where('sisa_tagihan', '>', 0)
+                    ->orderBy('jatuh_tempo')
+                    ->orderBy('id_tagihan')
+                    ->first();
 
-            // Ambil tagihan tertua yang masih memiliki sisa.
-            $tagihan = $daftarTagihan
-                ->first(fn ($item) => (float) $item->sisa_tagihan > 0);
-
-            // Jika seluruh tagihan lunas, ambil tagihan terakhir.
-            if (!$tagihan) {
-                $tagihan = $daftarTagihan->last();
+                // Jika semuanya lunas, ambil tagihan terakhir.
+                if (!$tagihan) {
+                    $tagihan = Tagihan::where(
+                        'id_penghunian',
+                        $utama->id_penghunian
+                    )
+                        ->orderByDesc('jatuh_tempo')
+                        ->orderByDesc('id_tagihan')
+                        ->first();
+                }
             }
-        }
 
             // Nominal tagihan.
             $jumlahTagihan = $skemaTersedia
@@ -1447,66 +1423,26 @@ public function perKamar(Request $request)
                 )
                 : null;
 
-
-            // Tentukan status tagihan berdasarkan prioritas.
-            if (!$skemaTersedia || !$tagihan) {
-                // Belum ada skema atau tenggat/tagihan.
-                $status = null;
-
-            } elseif ($sisaTagihan <= 0) {
-                // Prioritas 1: Tagihan sudah lunas.
+            // Tentukan status tagihan.
+            if (!$skemaTersedia) {
+                $status = 'belum_bayar';
+            } elseif ($tagihan && $sisaTagihan <= 0) {
                 $status = 'sudah_lunas';
-
-            } elseif (
-                $tagihan->jatuh_tempo &&
-                Carbon::today('Asia/Jakarta')->gt(
-                    Carbon::parse(
-                        $tagihan->jatuh_tempo,
-                        'Asia/Jakarta'
-                    )->startOfDay()
-                )
-            ) {
-                // Prioritas 2: Belum lunas dan hari ini melewati tenggat.
-                $status = 'terlambat';
-
             } elseif ($jumlahTerbayar > 0) {
-                // Prioritas 4: Sudah membayar sebagian.
                 $status = 'belum_lunas';
-
             } else {
-                // Prioritas 3: Belum ada pembayaran.
                 $status = 'belum_bayar';
             }
-
 
             // Tentukan jatuh tempo.
             $jatuhTempo = $tagihan?->jatuh_tempo;
 
             // Untuk bulanan yang sudah lunas, gunakan tenggat berikutnya.
-            // Untuk bulanan yang sudah lunas,
-            // tampilkan tenggat tagihan berikutnya.
             if (
                 $status === 'sudah_lunas' &&
-                $utama->skema_sewa === 'bulanan' &&
-                $tagihan
+                $utama->skema_sewa === 'bulanan'
             ) {
-                $tanggalTerakhir = Carbon::parse(
-                    $tagihan->jatuh_tempo
-                );
-
-                $bulanBerikutnya = $tanggalTerakhir
-                    ->copy()
-                    ->startOfMonth()
-                    ->addMonthNoOverflow();
-
-                $hariPatokan = $tanggalTerakhir->day;
-
-                $jatuhTempo = $bulanBerikutnya
-                    ->day(min(
-                        $hariPatokan,
-                        $bulanBerikutnya->daysInMonth
-                    ))
-                    ->toDateString();
+                $jatuhTempo = $utama->tenggat_pelunasan;
             }
 
             // Untuk tahunan yang sudah lunas, tidak ada tenggat berikutnya.
@@ -1518,9 +1454,13 @@ public function perKamar(Request $request)
             }
 
             // Periksa apakah DP sudah tercatat.
-            $sudahAdaDp = $penghunianSudahDp->has(
+            $sudahAdaDp = Pembayaran::where(
+                'id_penghunian',
                 $utama->id_penghunian
-            );
+            )
+                ->where('jenis_pembayaran', 'dp')
+                ->where('status', '!=', 'ditolak')
+                ->exists();
 
             // Tentukan aksi pembayaran.
             if (!$skemaTersedia) {
