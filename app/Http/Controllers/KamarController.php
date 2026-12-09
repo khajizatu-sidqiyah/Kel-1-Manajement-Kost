@@ -35,7 +35,6 @@ class KamarController extends Controller
             'harga_tahunan_1_orang' => ['nullable', 'numeric', 'min:0'],
             'harga_tahunan_2_orang' => ['nullable', 'numeric', 'min:0'],
             'status' => ['sometimes', 'in:kosong,terisi'],
-            'lantai' => ['sometimes', 'nullable', 'integer', 'min:1'],
         ]);
         if ($validator->fails()) return response()->json(['message' => 'Parameter permintaan tidak valid.', 'error' => ['code' => 422, 'message' => 'Validasi gagal.', 'status' => 'INVALID_ARGUMENT', 'details' => $validator->errors()]], 422);
         $kos = Kos::query()->first();
@@ -66,7 +65,6 @@ class KamarController extends Controller
             'harga_tahunan_1_orang' => ['sometimes', 'nullable', 'numeric', 'min:0'],
             'harga_tahunan_2_orang' => ['sometimes', 'nullable', 'numeric', 'min:0'],
             'status' => ['sometimes', 'required', 'in:kosong,terisi'],
-            'lantai' => ['sometimes', 'nullable', 'integer', 'min:1'],
         ]);
         if ($validator->fails()) return response()->json(['message' => 'Parameter permintaan tidak valid.', 'error' => ['code' => 422, 'message' => 'Validasi gagal.', 'status' => 'INVALID_ARGUMENT', 'details' => $validator->errors()]], 422);
         $kamar->update($validator->validated());
