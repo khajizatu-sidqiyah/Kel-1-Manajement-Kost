@@ -20,59 +20,36 @@ class PenghunianController extends Controller
      * Menampilkan seluruh data penghunian dengan dukungan
      * Multiple Filter, Search, dan Pagination di Backend.
      */
-    public function index(Request $request)
+        public function index(Request $request)
     {
-        $dpAktifSubquery = DB::table('pembayaran')
-            ->selectRaw('1')
-            ->where('jenis_pembayaran', 'dp')
-            ->whereIn('id_penghunian', function ($subquery) {
-                $subquery->select('penghunian_aktif.id_penghunian')
-                    ->from('penghunian as penghunian_aktif')
-                    ->whereColumn(
-                        'penghunian_aktif.id_kamar',
-                        'penghunian.id_kamar'
-                    )
-                    ->where('penghunian_aktif.status', 'aktif');
-            })
-            ->limit(1);
+        $query = Penghunian::with([
+            'kamar',
+            'penghuni',
+            'pembayaran'
+        ]);
 
-        $query = Penghunian::query()
-            ->select('penghunian.*')
-            ->selectSub($dpAktifSubquery, 'kamar_sudah_ada_dp')
-            ->withSum([
-                'pembayaranTerverifikasi as pembayaran_terverifikasi_sum_jumlah'
-            ], 'jumlah')
-            ->with([
-                'kamar',
-                'penghuni',
-            ]);
-
-        // Riwayat pembayaran hanya diperlukan pada form pencatatan pembayaran.
-        // Halaman lain tetap menerima agregat pembayaran tanpa memuat
-        // seluruh baris pembayaran.
-        if ($request->boolean('include_pembayaran')) {
-            $query->with('pembayaran');
-        }
-
-        // FILTER SKEMA SEWA
+        // FILTER SKEMA SEWA (MULTIPLE SELECT)
         if ($request->filled('skema')) {
             $skema = (array) $request->skema;
+
             $query->whereIn('skema_sewa', $skema);
         }
 
-        // FILTER STATUS PEMBAYARAN
+        // FILTER STATUS PEMBAYARAN (MULTIPLE SELECT)
         if ($request->filled('status_data')) {
             $statusData = (array) $request->status_data;
+
             $query->whereIn('status_pembayaran', $statusData);
         }
 
-        // FILTER STATUS PENGHUNIAN
+        // FILTER STATUS PENGHUNIAN (MULTIPLE SELECT)
         if ($request->filled('status')) {
             $status = (array) $request->status;
+
             $query->whereIn('status', $status);
         }
 
-        // FILTER PERAN PENYEWA
+        // FILTER PERAN PENYEWA (MULTIPLE SELECT)
         if ($request->filled('peran')) {
             $peran = collect((array) $request->peran)
                 ->map(function ($value) {
@@ -96,7 +73,7 @@ class PenghunianController extends Controller
             }
         }
 
-        // FILTER LANTAI
+        // FILTER LANTAI (MULTIPLE SELECT)
         if ($request->filled('lantai')) {
             $lantai = (array) $request->lantai;
 
@@ -315,7 +292,8 @@ class PenghunianController extends Controller
             )
                 ->lockForUpdate()
                 ->firstOrFail();
-                            $sudahTerdaftar = Penghunian::where(
+
+            $sudahTerdaftar = Penghunian::where(
                 'id_kamar',
                 $data['id_kamar']
             )
@@ -518,15 +496,298 @@ class PenghunianController extends Controller
         }
 
         return response()->json([
-            'message' => 'Penyewa utama berhasil diperbarui.',
+            'message' => 'Penyewa utama berhasil diubah.',
             'data' => $hasil,
         ]);
     }
 
     /**
-     * Mengakhiri penghunian.
+     * Endpoint pencatatan DP dialihkan ke PembayaranController.
      */
-    public function destroy(int $id)
+    public function catatDp(Request $request, int $id)
+    {
+        $request->merge([
+            'id_penghunian' => $id,
+            'jenis_pembayaran' => 'dp',
+        ]);
+
+        return app(PembayaranController::class)->store($request);
+    }
+
+    /**
+     * Menghitung total sewa, DP minimum, dan tenggat berdasarkan skema.
+     */
+    public function hitung(Request $request, int $id)
+    {
+        $validated = $request->validate([
+            'skema_sewa' => [
+                'required',
+                Rule::in([
+                    'bulanan',
+                    'tahunan',
+                ]),
+            ],
+        ], [
+            'skema_sewa.required' => 'Pilih skema sewa terlebih dahulu.',
+            'skema_sewa.in' => 'Skema sewa harus bulanan atau tahunan.',
+        ]);
+
+        return DB::transaction(function () use ($validated, $id) {
+            $penghunian = Penghunian::with('kamar')
+                ->lockForUpdate()
+                ->find($id);
+
+            if (!$penghunian) {
+                return response()->json([
+                    'message' => 'Data penghunian tidak ditemukan.',
+                    'error' => [
+                        'code' => 'OCCUPANCY_NOT_FOUND',
+                    ],
+                ], 404);
+            }
+
+            if ($penghunian->status !== 'aktif') {
+                return response()->json([
+                    'message' => 'Skema sewa hanya dapat diatur untuk penghunian aktif.',
+                    'error' => [
+                        'code' => 'OCCUPANCY_NOT_ACTIVE',
+                    ],
+                ], 422);
+            }
+
+            $penghuniAktif = Penghunian::where(
+                'id_kamar',
+                $penghunian->id_kamar
+            )
+                ->where('status', 'aktif')
+                ->lockForUpdate()
+                ->get();
+
+            $utama = $penghuniAktif->firstWhere(
+                'penyewa_utama',
+                true
+            );
+
+            if (
+                !$utama &&
+                $penghuniAktif->count() === 1
+            ) {
+                $utama = $penghuniAktif->first();
+
+                $utama->update([
+                    'penyewa_utama' => true,
+                ]);
+            }
+
+            if (
+                !$utama ||
+                (int) $utama->id_penghunian !==
+                (int) $penghunian->id_penghunian
+            ) {
+                return response()->json([
+                    'message' => 'Skema sewa harus diatur melalui penghunian penyewa utama.',
+                    'error' => [
+                        'code' => 'NOT_PRIMARY_TENANT',
+                    ],
+                ], 422);
+            }
+
+            $idPenghunianAktif = Penghunian::where(
+                'id_kamar',
+                $penghunian->id_kamar
+            )
+                ->where('status', 'aktif')
+                ->pluck('id_penghunian');
+
+            $sudahAdaPembayaran = Pembayaran::whereIn(
+                'id_penghunian',
+                $idPenghunianAktif
+            )->exists();
+
+            if ($sudahAdaPembayaran) {
+                return response()->json([
+                    'message' => 'Skema sewa tidak dapat diubah setelah pembayaran dicatat.',
+                    'error' => [
+                        'code' => 'PAYMENT_ALREADY_EXISTS',
+                    ],
+                ], 422);
+            }
+
+            $kamar = $penghunian->kamar;
+
+            if (!$kamar) {
+                return response()->json([
+                    'message' => 'Data kamar tidak ditemukan.',
+                    'error' => [
+                        'code' => 'ROOM_NOT_FOUND',
+                    ],
+                ], 404);
+            }
+
+            if ($validated['skema_sewa'] === 'bulanan') {
+                if (
+                    !is_numeric($kamar->harga) ||
+                    (float) $kamar->harga <= 0
+                ) {
+                    return response()->json([
+                        'message' => 'Harga sewa bulanan kamar belum diisi atau tidak valid.',
+                        'error' => [
+                            'code' => 'INVALID_MONTHLY_RENT',
+                        ],
+                    ], 422);
+                }
+
+                $totalSewa = round(
+                    (float) $kamar->harga,
+                    2
+                );
+
+                $dpMinimum = round(
+                    $totalSewa * 0.5,
+                    2
+                );
+
+                // Tenggat pertama mengikuti tanggal masuk.
+
+                $tenggat = $penghunian->tanggal_mulai
+                    ? Carbon::parse($penghunian->tanggal_mulai)->toDateString()
+                    : null;
+
+                } else {
+
+                // Harga tahunan berdasarkan jumlah penghuni aktif
+                    $jumlahPenghuni = $penghuniAktif->count();
+
+                    if ($jumlahPenghuni < 1 || $jumlahPenghuni > 2) {
+                        return response()->json([
+                            'message' => 'Jumlah penghuni kamar tidak valid.',
+                            'error' => [
+                                'code' => 'INVALID_TENANT_COUNT',
+                            ],
+                        ], 422);
+                    }
+
+                    // Harga tahunan:
+                    // 1 orang = Rp5.000.000
+                    // 2 orang = Rp6.900.000
+                    $totalSewa = $jumlahPenghuni === 1
+                        ? 5000000
+                        : 6900000;
+
+                    // DP minimum tahunan tetap Rp300.000
+                    $dpMinimum = 300000;
+
+                    // Tenggat pelunasan bulan setelah tanggal masuk
+                    $tenggat = $penghunian->tanggal_mulai
+                        ? Carbon::parse($penghunian->tanggal_mulai)
+                            ->addMonthsNoOverflow(2)
+                            ->toDateString()
+                        : null;
+                
+                }
+            $penghunian->update([
+                'skema_sewa' => $validated['skema_sewa'],
+                'total_sewa' => $totalSewa,
+                'dp_minimum' => $dpMinimum,
+                'tenggat_pelunasan' => $tenggat,
+                'status_pembayaran' => 'belum_lunas',
+            ]);
+
+            // Terbitkan tagihan pertama setelah skema dan tenggat disimpan.
+            $penghunian->refresh();
+            
+            app(TagihanService::class)
+                ->terbitkanTagihan($penghunian);
+
+            return response()->json([
+                'message' => $tenggat === null
+    ? 'DP berhasil dihitung. Isi tanggal masuk untuk menghitung tenggat.'
+    : 'Perhitungan sewa, DP minimum, dan tenggat berhasil disimpan.',
+                'data' => $penghunian->fresh()->load([
+                    'kamar',
+                    'penghuni',
+                    'pembayaran',
+                ]),
+            ]);
+        });
+    }
+
+    /**
+     * Mengubah tenggat pembayaran tahunan.
+     */
+    public function ubahTenggat(Request $request, int $id)
+    {
+        $validated = $request->validate([
+            'tenggat_pelunasan' => [
+                'required',
+                'date',
+            ],
+        ]);
+
+        $penghunian = Penghunian::find($id);
+
+        if (!$penghunian) {
+            return response()->json([
+                'message' => 'Data penghunian tidak ditemukan.',
+                'error' => [
+                    'code' => 'OCCUPANCY_NOT_FOUND',
+                ],
+            ], 404);
+        }
+
+        if ($penghunian->skema_sewa !== 'tahunan') {
+            return response()->json([
+                'message' => 'Pengubahan tenggat hanya berlaku untuk sewa tahunan.',
+                'error' => [
+                    'code' => 'INVALID_RENT_SCHEME',
+                ],
+            ], 422);
+        }
+
+        if (!$penghunian->tanggal_mulai) {
+            return response()->json([
+                'message' => 'Isi tanggal masuk terlebih dahulu sebelum mengubah tenggat.',
+                'error' => [
+                    'code' => 'START_DATE_NOT_SET',
+                ],
+            ], 422);
+        }
+
+        $tanggalMulai = Carbon::parse(
+            $penghunian->tanggal_mulai
+        )->startOfDay();
+
+        $tanggalTenggat = Carbon::parse(
+            $validated['tenggat_pelunasan']
+        )->startOfDay();
+
+        if ($tanggalTenggat->lt($tanggalMulai)) {
+            return response()->json([
+                'message' => 'Tenggat tidak boleh sebelum tanggal mulai sewa.',
+                'error' => [
+                    'code' => 'INVALID_DUE_DATE',
+                ],
+            ], 422);
+        }
+
+        $penghunian->update([
+            'tenggat_pelunasan' => $tanggalTenggat->toDateString(),
+        ]);
+
+        return response()->json([
+            'message' => 'Tenggat pelunasan berhasil diubah.',
+            'data' => $penghunian->fresh()->load([
+                'kamar',
+                'penghuni',
+                'pembayaran',
+            ]),
+        ]);
+    }
+
+    /**
+     * Menghitung tenggat bulanan berikutnya.
+     */
+    public function tenggatBerikutnya(int $id)
     {
         $penghunian = Penghunian::find($id);
 
@@ -539,8 +800,62 @@ class PenghunianController extends Controller
             ], 404);
         }
 
-        DB::transaction(function () use ($penghunian) {
-            $kamar = Kamar::where(
+        if ($penghunian->skema_sewa !== 'bulanan') {
+            return response()->json([
+                'message' => 'Fitur ini hanya berlaku untuk sewa bulanan.',
+                'error' => [
+                    'code' => 'INVALID_RENT_SCHEME',
+                ],
+            ], 422);
+        }
+
+        if (!$penghunian->tenggat_pelunasan) {
+            return response()->json([
+                'message' => 'Tenggat pembayaran saat ini belum tersedia.',
+                'error' => [
+                    'code' => 'DUE_DATE_NOT_SET',
+                ],
+            ], 422);
+        }
+
+        $tenggatSekarang = Carbon::parse(
+            $penghunian->tenggat_pelunasan
+        );
+
+        $tanggalBerikutnya = $tenggatSekarang
+            ->copy()
+            ->addMonthNoOverflow();
+
+        if ($tenggatSekarang->isLastOfMonth()) {
+            $tanggalBerikutnya->endOfMonth();
+        }
+
+        $penghunian->update([
+            'tenggat_pelunasan' => $tanggalBerikutnya->toDateString(),
+        ]);
+
+        return response()->json([
+            'message' => 'Tenggat berikutnya berhasil dihitung.',
+            'data' => [
+                'tenggat_sekarang' => $tenggatSekarang->toDateString(),
+                'tenggat_berikutnya' => $tanggalBerikutnya->toDateString(),
+            ],
+        ]);
+    }
+
+    /**
+     * Menyelesaikan penghunian.
+     */
+    public function selesai(int $id)
+    {
+        $hasil = DB::transaction(function () use ($id) {
+            $penghunian = Penghunian::find($id);
+
+            if (!$penghunian) {
+                return null;
+            }
+
+            Kamar::where(
                 'id_kamar',
                 $penghunian->id_kamar
             )
@@ -552,26 +867,51 @@ class PenghunianController extends Controller
                 'penyewa_utama' => false,
             ]);
 
-            $masihAdaPenghuniAktif = Penghunian::where(
+            $penghuniAktif = Penghunian::where(
                 'id_kamar',
                 $penghunian->id_kamar
             )
                 ->where('status', 'aktif')
-                ->exists();
+                ->orderBy('id_penghunian')
+                ->get();
 
-            if (!$masihAdaPenghuniAktif && $kamar) {
-                $kamar->update([
+            if ($penghuniAktif->isEmpty()) {
+                Kamar::where(
+                    'id_kamar',
+                    $penghunian->id_kamar
+                )->update([
                     'status' => 'kosong',
                 ]);
-            } elseif ($kamar) {
-                $kamar->update([
-                    'status' => 'terisi',
-                ]);
+            } else {
+                $adaPenyewaUtama = $penghuniAktif
+                    ->contains('penyewa_utama', true);
+
+                if (!$adaPenyewaUtama) {
+                    $penghuniAktif->first()->update([
+                        'penyewa_utama' => true,
+                    ]);
+                }
             }
+
+            return $penghunian->fresh()->load([
+                'kamar',
+                'penghuni',
+                'pembayaran',
+            ]);
         });
 
+        if (!$hasil) {
+            return response()->json([
+                'message' => 'Data penghunian tidak ditemukan.',
+                'error' => [
+                    'code' => 'OCCUPANCY_NOT_FOUND',
+                ],
+            ], 404);
+        }
+
         return response()->json([
-            'message' => 'Penghunian berhasil diakhiri.',
+            'message' => 'Penghunian berhasil diselesaikan.',
+            'data' => $hasil,
         ]);
     }
 }
