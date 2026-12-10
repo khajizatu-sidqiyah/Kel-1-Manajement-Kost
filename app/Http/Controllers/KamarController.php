@@ -10,21 +10,32 @@ use Illuminate\Support\Facades\Validator;
 class KamarController extends Controller
 {
     public function index()
-    {
-        $kamar = Kamar::query()
-            ->with([
-                'kos',
-                'penghunianAktif.penghuni',
-            ])
-            ->orderBy('id_kamar')
-            ->get();
+{
+    $kamar = Kamar::query()
+        ->with([
+            'kos',
+            'penghunianAktif.penghuni',
+        ])
+        ->orderBy('id_kamar')
+        ->get();
 
-        return response()->json([
-            'message' => '',
-            'data' => $kamar,
-        ], 200);
-    }
+    // Tentukan status kamar berdasarkan penghunian aktif.
+    // Perubahan ini hanya untuk respons API, tidak mengubah database.
+    $kamar->each(function ($item) {
+        $adaPenghuni = $item->penghunianAktif->isNotEmpty();
 
+        $item->setAttribute(
+            'status',
+            $adaPenghuni ? 'terisi' : 'kosong'
+        );
+    });
+
+    return response()->json([
+        'message' => 'Data kamar berhasil diambil.',
+        'data' => $kamar,
+    ], 200);
+}
+    
     public function store(Request $request)
     {
         $validator = Validator::make($request->all(), [
