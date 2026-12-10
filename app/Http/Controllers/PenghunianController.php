@@ -22,29 +22,11 @@ class PenghunianController extends Controller
      */
         public function index(Request $request)
     {
-        $dpAktifSubquery = DB::table('pembayaran')
-            ->selectRaw('1')
-            ->where('jenis_pembayaran', 'dp')
-            ->whereIn('id_penghunian', function ($subquery) {
-                $subquery->select('penghunian_aktif.id_penghunian')
-                    ->from('penghunian as penghunian_aktif')
-                    ->whereColumn(
-                        'penghunian_aktif.id_kamar',
-                        'penghunian.id_kamar'
-                    )
-                    ->where('penghunian_aktif.status', 'aktif');
-            })
-            ->limit(1);
-
-        $query = Penghunian::query()
-    ->select('penghunian.*')
-    ->withSum([
-        'pembayaranTerverifikasi as pembayaran_terverifikasi_sum_jumlah'
-    ], 'jumlah')
-    ->with([
-        'kamar:id_kamar,no_kamar,lantai,harga,status',
-        'penghuni:id_penghuni,nama_penghuni,no_telepon',
-    ]);
+        $query = Penghunian::with([
+            'kamar',
+            'penghuni',
+            'pembayaran'
+        ]);
 
         // FILTER SKEMA SEWA (MULTIPLE SELECT)
         if ($request->filled('skema')) {
