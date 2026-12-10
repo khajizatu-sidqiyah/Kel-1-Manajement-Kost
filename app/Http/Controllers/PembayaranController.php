@@ -14,100 +14,10 @@ use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\Rule;
 use App\Models\Tagihan;
 use App\Services\TagihanService;
-use Illuminate\Support\Collection;
+use Illuminate\Database\Eloquent\Collection;
 
 class PembayaranController extends Controller
 {
-    private function paginateCollection($rows, Request $request, string $label)
-{
-    $showAll = $request->boolean('tampilkan_semua')
-        || strtolower((string) $request->input('per_page')) === 'all';
-
-    $total = $rows->count();
-
-    if ($showAll) {
-        $data = $rows->values();
-
-        return [
-            'data' => $data,
-            'meta' => [
-                'current_page' => 1,
-                'per_page' => 'all',
-                'total' => $total,
-                'last_page' => 1,
-                'from' => $total > 0 ? 1 : null,
-                'to' => $total > 0 ? $total : null,
-                'show_all' => true,
-            ],
-        ];
-    }
-
-    $perPage = (int) $request->input('per_page', 10);
-    $perPage = max(1, min($perPage, 100));
-
-    $lastPage = max(1, (int) ceil($total / $perPage));
-    $page = max(1, min((int) $request->input('page', 1), $lastPage));
-
-    $data = $rows
-        ->slice(($page - 1) * $perPage, $perPage)
-        ->values();
-
-    $from = $total > 0 ? (($page - 1) * $perPage) + 1 : null;
-    $to = $total > 0 ? min($page * $perPage, $total) : null;
-
-    return [
-        'data' => $data,
-        'meta' => [
-            'current_page' => $page,
-            'per_page' => $perPage,
-            'total' => $total,
-            'last_page' => $lastPage,
-            'from' => $from,
-            'to' => $to,
-            'show_all' => false,
-        ],
-    ];
-}
-
-    private function attachJenisTagihan(Pembayaran $pembayaran): Pembayaran
-    {
-        $skemaRaw = $pembayaran->penghunian?->skema_sewa;
-
-        if (empty($skemaRaw)) {
-            $skemaRaw = $pembayaran->alokasiTagihan
-                ->map(fn ($alokasi) => $alokasi->tagihan?->jenis_tagihan)
-                ->filter()
-                ->unique()
-                ->first();
-        }
-
-        $skemaNormalized = $skemaRaw ? strtolower(trim((string) $skemaRaw)) : null;
-        $skemaLabel = $skemaNormalized ? ucfirst($skemaNormalized) : null;
-
-        $pembayaran->setAttribute('skema_sewa', $skemaNormalized);
-        $pembayaran->setAttribute('skemaSewa', $skemaNormalized);
-        $pembayaran->setAttribute('jenis_tagihan', $skemaLabel);
-        $pembayaran->setAttribute('jenisTagihan', $skemaLabel);
-
-        return $pembayaran;
-    }
-
-    /**
-    * Pilihan "semua" dan string kosong berarti tidak memakai filter.
-    */
-    private function normalizeFilterValues(Request $request, array $fields): void
-    {
-        foreach ($fields as $field) {
-            $value = $request->input($field);
-
-            if (
-                is_string($value) &&
-                in_array(strtolower(trim($value)), ['semua', 'all', ''], true)
-            ) {
-                $request->merge([$field => null]);
-        }
-    }
-}
     /**
      * Format response error mengikuti API contract.
      */
@@ -160,18 +70,10 @@ class PembayaranController extends Controller
      */
     public function index(Request $request)
     {
-    $request->validate([
-        'page' => ['sometimes', 'integer', 'min:1'],
-        'per_page' => ['sometimes', 'regex:/^(all|[1-9][0-9]*)$/i'],
-        'tampilkan_semua' => ['sometimes', 'boolean'],
-    ]);
-
-    $query = Pembayaran::with([
-        'penghunian.kamar',
-        'penghunian.penghuni',
-        'alokasiTagihan.tagihan',
-    ]);
-
+        $query = Pembayaran::with([
+            'penghunian.kamar',
+            'penghunian.penghuni',
+        ]);
 
         // Filter jenis pembayaran.
         $jenis = $request->input('jenis_pembayaran', []);
@@ -253,8 +155,7 @@ class PembayaranController extends Controller
             || strtolower((string) $request->input('per_page')) === 'all';
 
         if ($showAll) {
-            $rows = $baseQuery->get()
-                ->map(fn ($item) => $this->attachJenisTagihan($item));
+            $rows = $baseQuery->get();
             $total = $rows->count();
 
             $pagination = [
@@ -278,9 +179,7 @@ class PembayaranController extends Controller
                 $page
             );
 
-            $rows = collect($paginator->items())
-                ->map(fn ($item) => $this->attachJenisTagihan($item))
-                ->all();
+            $rows = $paginator->items();
 
             $pagination = [
                 'total' => $paginator->total(),
@@ -308,7 +207,6 @@ class PembayaranController extends Controller
         $pembayaran = Pembayaran::with([
             'penghunian.kamar',
             'penghunian.penghuni',
-            'alokasiTagihan.tagihan',
         ])->find($id);
 
         if (!$pembayaran) {
@@ -318,8 +216,6 @@ class PembayaranController extends Controller
                 'NOT_FOUND'
             );
         }
-
-        $pembayaran = $this->attachJenisTagihan($pembayaran);
 
         return response()->json([
             'message' => 'Detail pembayaran berhasil diambil.',
@@ -1185,30 +1081,30 @@ class PembayaranController extends Controller
             }
 
             // Memperbarui status pembayaran.
-            $pembayaran->update([
-                'status' => $statusBaru,
-            ]);
+$pembayaran->update([
+    'status' => $statusBaru,
+]);
 
-            $tagihanService = app(TagihanService::class);
+$tagihanService = app(TagihanService::class);
 
-            // Jika pembayaran sebelumnya terverifikasi,
-            // tetapi sekarang tidak lagi terverifikasi,
-            // batalkan seluruh alokasi pembayarannya.
-            if (
-                $statusSebelumnya === 'terverifikasi' &&
-                $statusBaru !== 'terverifikasi'
-            ) {
-                $tagihanService->batalkanAlokasiPembayaran($pembayaran);
-        }
-        
-        // Jika status berubah menjadi terverifikasi,
-        // alokasikan pembayaran ke tagihan tertua yang belum lunas.
-        if (
-            $statusBaru === 'terverifikasi' &&
-            $statusSebelumnya !== 'terverifikasi'
-        ) {
-            $tagihanService->alokasikanPembayaran($pembayaran);
-        }
+// Jika pembayaran sebelumnya terverifikasi,
+// tetapi sekarang tidak lagi terverifikasi,
+// batalkan seluruh alokasi pembayarannya.
+if (
+    $statusSebelumnya === 'terverifikasi' &&
+    $statusBaru !== 'terverifikasi'
+) {
+    $tagihanService->batalkanAlokasiPembayaran($pembayaran);
+}
+
+// Jika status berubah menjadi terverifikasi,
+// alokasikan pembayaran ke tagihan tertua yang belum lunas.
+if (
+    $statusBaru === 'terverifikasi' &&
+    $statusSebelumnya !== 'terverifikasi'
+) {
+    $tagihanService->alokasikanPembayaran($pembayaran);
+}
 
             // Menghitung ulang total pembayaran terverifikasi.
             $queryTotalTerbayar = Pembayaran::where(
@@ -1259,7 +1155,7 @@ class PembayaranController extends Controller
             // Memperbarui status pembayaran penghunian.
             $penghunian->update([
                 'status_pembayaran' => $statusPembayaran,
-            ]);
+        ]);
             return response()->json([
                 'message' => 'Status pembayaran berhasil diperbarui.',
                 'data' => [
@@ -1289,18 +1185,9 @@ class PembayaranController extends Controller
     
 public function perKamar(Request $request)
 {
-    $this->normalizeFilterValues($request, [
-    'status_tagihan',
-    'status_pembayaran',
-    'skema_sewa',
-    'jenis_tagihan',
-    'lantai',
-]);
-
     $validated = $request->validate([
         'page' => ['sometimes', 'integer', 'min:1'],
-        'per_page' => ['sometimes', 'regex:/^(all|[1-9][0-9]*)$/i'],
-        'tampilkan_semua' => ['sometimes', 'boolean'],
+        'per_page' => ['sometimes', 'integer', 'min:1', 'max:100'],
 
         'status_tagihan' => [
             'sometimes',
@@ -1313,100 +1200,32 @@ public function perKamar(Request $request)
             ]),
         ],
 
-        'status_pembayaran' => [
-            'sometimes',
-            'nullable',
-            Rule::in([
-                'belum_bayar',
-                'belum_lunas',
-                'sudah_lunas',
-        ]),
-    ],
-
         'skema_sewa' => [
             'sometimes',
-            'nullable',
+            'required',
             Rule::in(['bulanan', 'tahunan']),
         ],
 
-        'jenis_tagihan' => [
-            'sometimes',
-            'nullable',
-            Rule::in(['bulanan', 'tahunan']),
-    ],
-
         'lantai' => [
             'sometimes',
-            'nullable',
+            'required',
             Rule::in(['1', '2']),
         ],
     ]);
 
-    // Ambil penghunian aktif dan relasinya dalam query terpisah yang tetap
-    // dibatasi jumlahnya oleh eager loading.
-    $penghunianAktif = Penghunian::query()
-    ->select([
-        'id_penghunian',
-        'id_kamar',
-        'id_penghuni',
-        'status',
-        'penyewa_utama',
-        'skema_sewa',
-        'total_sewa',
+    $tagihanService = app(TagihanService::class);
+
+    // Ambil seluruh penghunian aktif beserta relasinya.
+    $penghunianAktif = Penghunian::with([
+        'kamar',
+        'penghuni',
     ])
-    ->with([
-        'kamar:id_kamar,no_kamar,lantai',
-        'penghuni:id_penghuni,nama_penghuni',
-    ])
-    ->where('status', 'aktif')
-    ->orderBy('id_kamar')
-    ->orderBy('id_penghunian')
-    ->get();
+        ->where('status', 'aktif')
+        ->get();
 
-    $idPenghunianAktif = $penghunianAktif
-        ->pluck('id_penghunian')
-        ->unique()
-        ->values();
-
-    // Ambil seluruh tagihan untuk penghunian aktif sekaligus.
-    // Sebelumnya query tagihan dijalankan 1-2 kali untuk setiap kamar.
-    $tagihanByPenghunian = $idPenghunianAktif->isEmpty()
-    ? collect()
-    : Tagihan::query()
-        ->select([
-            'id_tagihan',
-            'id_penghunian',
-            'jenis_tagihan',
-            'periode',
-            'jatuh_tempo',
-            'jumlah_tagihan',
-            'jumlah_terbayar',
-            'sisa_tagihan',
-        ])
-        ->whereIn('id_penghunian', $idPenghunianAktif)
-        ->orderBy('jatuh_tempo')
-        ->orderBy('id_tagihan')
-        ->get()
-        ->groupBy('id_penghunian');
-
-    // Ambil daftar penghunian yang sudah memiliki DP sekaligus.
-    // Status ditolak tetap tidak dianggap sebagai DP yang sudah tercatat,
-    // sama seperti perilaku endpoint sebelumnya.
-    $penghunianDenganDp = $idPenghunianAktif->isEmpty()
-        ? collect()
-        : Pembayaran::query()
-            ->whereIn('id_penghunian', $idPenghunianAktif)
-            ->where('jenis_pembayaran', 'dp')
-            ->where('status', '!=', 'ditolak')
-            ->distinct()
-            ->pluck('id_penghunian');
-
-    $rows = $penghunianAktif
+        $rows = $penghunianAktif
         ->groupBy('id_kamar')
-        ->map(function ($daftar) use (
-            $tagihanByPenghunian,
-            $penghunianDenganDp
-        ) {
+        ->map(function ($daftar) use ($tagihanService) {
 
             $penghunianPertama = $daftar->first();
             $kamar = $penghunianPertama->kamar;
@@ -1435,11 +1254,9 @@ public function perKamar(Request $request)
                 return [
                     'id_kamar' => $kamar->id_kamar,
                     'no_kamar' => $kamar->no_kamar,
-                    'lantai' => $kamar->lantai,
                     'penyewa_utama' => null,
                     'id_penghunian' => null,
                     'jumlah_penghuni_aktif' => $daftar->count(),
-                    'jenis_tagihan' => null,
                     'skema_sewa' => null,
                     'periode' => '-',
                     'jatuh_tempo' => null,
@@ -1461,23 +1278,33 @@ public function perKamar(Request $request)
                 true
             );
 
+            // Tagihan hanya diterbitkan jika skema sudah tersedia.
+            if ($skemaTersedia) {
+                $tagihanService->terbitkanTagihan($utama);
+            }
+
             $tagihan = null;
 
             if ($skemaTersedia) {
-                $daftarTagihan = $tagihanByPenghunian->get(
-                    $utama->id_penghunian,
-                    collect()
-                );
-
-                // Daftar sudah diurutkan dari jatuh tempo terlama.
                 // Ambil tagihan tertua yang masih memiliki sisa.
-                $tagihan = $daftarTagihan->first(
-                    fn ($item) => (float) $item->sisa_tagihan > 0
-                );
+                $tagihan = Tagihan::where(
+                    'id_penghunian',
+                    $utama->id_penghunian
+                )
+                    ->where('sisa_tagihan', '>', 0)
+                    ->orderBy('jatuh_tempo')
+                    ->orderBy('id_tagihan')
+                    ->first();
 
-                // Jika semuanya lunas, gunakan tagihan terakhir.
+                // Jika semuanya lunas, ambil tagihan terakhir.
                 if (!$tagihan) {
-                    $tagihan = $daftarTagihan->last();
+                    $tagihan = Tagihan::where(
+                        'id_penghunian',
+                        $utama->id_penghunian
+                    )
+                        ->orderByDesc('jatuh_tempo')
+                        ->orderByDesc('id_tagihan')
+                        ->first();
                 }
             }
 
@@ -1572,9 +1399,13 @@ public function perKamar(Request $request)
             }
 
             // Periksa apakah DP sudah tercatat.
-            $sudahAdaDp = $penghunianDenganDp->contains(
+            $sudahAdaDp = Pembayaran::where(
+                'id_penghunian',
                 $utama->id_penghunian
-            );
+            )
+                ->where('jenis_pembayaran', 'dp')
+                ->where('status', '!=', 'ditolak')
+                ->exists();
 
             // Tentukan aksi pembayaran.
             if (!$skemaTersedia) {
@@ -1590,7 +1421,6 @@ public function perKamar(Request $request)
             return [
                 'id_kamar' => $kamar->id_kamar,
                 'no_kamar' => $kamar->no_kamar,
-                'lantai' => $kamar->lantai,
 
                 'penyewa_utama' => [
                     'id_penghuni' => $utama->id_penghuni,
@@ -1600,6 +1430,7 @@ public function perKamar(Request $request)
 
                 'id_penghunian' => $utama->id_penghunian,
                 'jumlah_penghuni_aktif' => $daftar->count(),
+
                 'jenis_tagihan' => $utama->skema_sewa,
 
                 'periode' => (
@@ -1632,97 +1463,70 @@ public function perKamar(Request $request)
         ->filter()
         ->values();
 
-        // Filter jenis tagihan berdasarkan parameter jenis_tagihan.
-        // Parameter skema_sewa tetap didukung untuk kompatibilitas.
-        $jenisTagihan = $validated['jenis_tagihan']
-            ?? $validated['skema_sewa']
-            ?? null;
-
-        if ($jenisTagihan !== null) {
-            $rows = $rows
-                ->where('jenis_tagihan', $jenisTagihan)
-                ->values();
-        }
-
-    // Filter status tagihan.
-    // Menerima parameter status_tagihan maupun status_pembayaran.
-    $statusFilter = $validated['status_pembayaran']
-        ?? $validated['status_tagihan']
-        ?? null;
-
-    if ($statusFilter !== null && $statusFilter !== '') {
-        $rows = $rows
-            ->where('status_tagihan', $statusFilter)
-            ->values();
-    }
-
-    // Filter lantai; field lantai sudah ikut disertakan pada setiap row.
-    if (!empty($validated['lantai'])) {
-        $rows = $rows
-            ->where('lantai', (int) $validated['lantai'])
-            ->values();
-    }
-
-    // Pagination dan opsi tampilkan semua.
-    $total = $rows->count();
-    $showAll = $request->boolean('tampilkan_semua')
-        || strtolower((string) $request->input('per_page')) === 'all';
-
-    if ($showAll) {
-        $data = $rows->values();
-
-        $meta = [
-            'current_page' => 1,
-            'per_page' => 'all',
-            'total' => $total,
-            'last_page' => 1,
-            'from' => $total > 0 ? 1 : null,
-            'to' => $total > 0 ? $total : null,
-            'show_all' => true,
-        ];
-    } else {
-        $perPage = min(100, max(1, (int) $request->input('per_page', 10)));
-        $lastPage = max(1, (int) ceil($total / $perPage));
-        $page = min($lastPage, max(1, (int) $request->input('page', 1)));
-
-        $data = $rows
-            ->slice(($page - 1) * $perPage, $perPage)
-        ->values();
-
-    $meta = [
-        'current_page' => $page,
-        'per_page' => $perPage,
-        'total' => $total,
-        'last_page' => $lastPage,
-        'from' => $total > 0 ? (($page - 1) * $perPage) + 1 : null,
-        'to' => $total > 0 ? min($page * $perPage, $total) : null,
-        'show_all' => false,
-    ];
+    // Filter skema sewa: bulanan atau tahunan.
+if (!empty($validated['skema_sewa'])) {
+    $rows = $rows->where(
+        'jenis_tagihan',
+        $validated['skema_sewa']
+    )->values();
 }
+
+// Filter status tagihan.
+if (!empty($validated['status_tagihan'])) {
+    $rows = $rows->where(
+        'status_tagihan',
+        $validated['status_tagihan']
+    )->values();
+}
+
+// Filter lantai 1 atau 2.
+if (!empty($validated['lantai'])) {
+    $rows = $rows->filter(function ($row) use ($validated) {
+        $kamar = Kamar::find($row['id_kamar']);
+
+        return (string) ($kamar?->lantai ?? '') ===
+            (string) $validated['lantai'];
+    })->values();
+}
+
+    // Pagination.
+    $page = (int) ($validated['page'] ?? 1);
+    $perPage = (int) ($validated['per_page'] ?? 10);
+
+    $total = $rows->count();
+
+    $data = $rows
+        ->slice(($page - 1) * $perPage, $perPage)
+        ->values();
 
     return response()->json([
         'message' => $data->isEmpty()
             ? 'Belum ada kamar berpenghuni.'
             : 'Daftar tagihan per kamar berhasil diambil.',
+
         'data' => $data,
-        'meta' => $meta,
+
+        'meta' => [
+            'current_page' => $page,
+            'per_page' => $perPage,
+            'total' => $total,
+            'last_page' => max(
+                1,
+                (int) ceil($total / $perPage)
+            ),
+        ],
     ]);
 }
+
+
 private function riwayatPembayaranQuery(
     Request $request,
     ?int $idKamar = null
 ) {
-    $this->normalizeFilterValues($request, [
-    'periode',
-    'skema_sewa',
-    'lantai',
-    'jenis_tagihan',
-]);
-
     $validated = $request->validate([
         'periode' => [
             'sometimes',
-            'nullable',
+            'required',
             Rule::in([
                 'bulan_ini',
                 'bulan_lalu',
@@ -1735,35 +1539,21 @@ private function riwayatPembayaranQuery(
 
         'skema_sewa' => [
             'sometimes',
-            'nullable',
+            'required',
             Rule::in(['bulanan', 'tahunan']),
         ],
 
         'lantai' => [
             'sometimes',
-            'nullable',
+            'required',
             Rule::in(['1', '2']),
         ],
     ]);
 
-    $query = Pembayaran::query()
-    ->select([
-        'id_pembayaran',
-        'id_penghunian',
-        'jenis_pembayaran',
-        'tanggal_bayar',
-        'periode_tagihan',
-        'jumlah',
-        'metode_pembayaran',
-        'status',
-        'created_at',
-    ])
-    ->with([
-        'penghunian:id_penghunian,id_penghuni,id_kamar',
-        'penghunian.penghuni:id_penghuni,nama_penghuni',
-        'penghunian.kamar:id_kamar,no_kamar,lantai',
-        'alokasiTagihan:id_alokasi,id_pembayaran,id_tagihan,jumlah_dialokasikan',
-        'alokasiTagihan.tagihan:id_tagihan,periode',
+    $query = Pembayaran::with([
+        'penghunian.penghuni',
+        'penghunian.kamar',
+        'alokasiTagihan.tagihan',
     ]);
 
     if ($idKamar !== null) {
@@ -1776,70 +1566,142 @@ private function riwayatPembayaranQuery(
     $query->whereHas('penghunian', function ($q) use ($validated) {
         $q->where('skema_sewa', $validated['skema_sewa']);
     });
-
-    if ($request->filled('jenis_tagihan')) {
-    $jenisTagihan = strtolower((string) $request->input('jenis_tagihan'));
-
-    $query->whereHas('alokasiTagihan.tagihan', function ($q) use ($jenisTagihan) {
-        $q->where('jenis_tagihan', $jenisTagihan);
-    })->with([
-        'alokasiTagihan' => function ($q) use ($jenisTagihan) {
-            $q->whereHas('tagihan', function ($tagihanQuery) use ($jenisTagihan) {
-                $tagihanQuery->where('jenis_tagihan', $jenisTagihan);
-            })->with('tagihan');
-        },
-    ]);
 }
 
-if (!empty($validated['periode'])) {
+    if (!empty($validated['lantai'])) {
+        $query->whereHas('penghunian.kamar', function ($q) use ($validated) {
+            $q->where('lantai', $validated['lantai']);
+        });
+    }
+
+    // Filter periode berdasarkan tanggal transaksi.
     $today = Carbon::today();
-    $awal = null;
-    $akhir = null;
 
-    switch ($validated['periode']) {
-        case 'bulan_ini':
-            $awal = $today->copy()->startOfMonth()->toDateString();
-            $akhir = $today->copy()->endOfMonth()->toDateString();
-            break;
+    if (!empty($validated['periode'])) {
+        $awal = null;
+        $akhir = null;
 
-        case 'bulan_lalu':
-            $bulanLalu = $today->copy()->subMonthNoOverflow();
-            $awal = $bulanLalu->copy()->startOfMonth()->toDateString();
-            $akhir = $bulanLalu->copy()->endOfMonth()->toDateString();
-            break;
+        switch ($validated['periode']) {
+            case 'bulan_ini':
+                $awal = $today->copy()->startOfMonth();
+                $akhir = $today->copy()->endOfMonth();
+                break;
 
-        case '6_bulan_lalu':
-            $tanggal = $today->copy()->subMonthsNoOverflow(6);
-            $awal = $tanggal->copy()->startOfMonth()->toDateString();
-            $akhir = $tanggal->copy()->endOfMonth()->toDateString();
-            break;
+            case 'bulan_lalu':
+                $bulanLalu = $today->copy()->subMonthNoOverflow();
+                $awal = $bulanLalu->startOfMonth();
+                $akhir = $bulanLalu->endOfMonth();
+                break;
 
-        case 'tahun_ini':
-            $awal = $today->copy()->startOfYear()->toDateString();
-            $akhir = $today->copy()->endOfYear()->toDateString();
-            break;
+            case '6_bulan_lalu':
+                $awal = $today->copy()->subMonthsNoOverflow(5)->startOfMonth();
+                $akhir = $today->copy()->endOfMonth();
+                break;
 
-        case 'tahun_lalu':
-            $tahunLalu = $today->copy()->subYear();
-            $awal = $tahunLalu->copy()->startOfYear()->toDateString();
-            $akhir = $tahunLalu->copy()->endOfYear()->toDateString();
-            break;
+            case 'tahun_ini':
+                $awal = $today->copy()->startOfYear();
+                $akhir = $today->copy()->endOfYear();
+                break;
+                
+            case 'tahun_lalu':
+                $tahunLalu = $today->copy()->subYear();
+                $awal = $tahunLalu->copy()->startOfYear();
+                $akhir = $tahunLalu->copy()->endOfYear();
+                break;
 
-        case '2_tahun_lalu':
-            $duaTahunLalu = $today->copy()->subYears(2);
-            $awal = $duaTahunLalu->copy()->startOfYear()->toDateString();
-            $akhir = $duaTahunLalu->copy()->endOfYear()->toDateString();
-            break;
-    }
+            case '2_tahun_lalu':
+                $duaTahunLalu = $today->copy()->subYears(2);
+                $awal = $duaTahunLalu->copy()->startOfYear();
+                $akhir = $duaTahunLalu->copy()->endOfYear();
+                break;
+        }
 
-    if ($awal && $akhir) {
-        $query->whereBetween('tanggal_bayar', [$awal, $akhir]);
-    }
-    
+     if ($awal && $akhir) {
+        $query->whereHas('alokasiTagihan.tagihan', function ($q) use (
+            $awal,
+            $akhir
+        ) {
+            $q->whereBetween('periode', [
+                $awal->toDateString(),
+                $akhir->toDateString(),
+            ]);
+        });
     }
 }
 
     return $query;
+}
+
+private function formatRiwayatPembayaran(Collection$pembayaran)
+{
+    return $pembayaran->map(function ($item) {
+
+        $alokasi = $item->alokasiTagihan->map(function ($data) {
+
+            $tagihan = $data->tagihan;
+
+            return [
+                'id_tagihan' => $tagihan->id_tagihan ?? null,
+
+                'periode' => (
+                    $tagihan &&
+                    $tagihan->periode
+                )
+                    ? Carbon::parse($tagihan->periode)
+                        ->translatedFormat('F Y')
+                    : '-',
+
+                'jumlah_dialokasikan' =>
+                    (float) $data->jumlah_dialokasikan,
+            ];
+        })->values();
+
+        // Periode transaksi berasal dari alokasi tagihan.
+        $periode = $alokasi
+            ->pluck('periode')
+            ->filter(fn ($value) => $value !== '-')
+            ->unique()
+            ->implode(', ');
+
+        // Data lama tetap bisa dibaca jika belum memiliki alokasi.
+        if ($periode === '' && $item->periode_tagihan) {
+            $periode = Carbon::parse(
+                $item->periode_tagihan
+            )->translatedFormat('F Y');
+        }
+
+        return [
+            'id_pembayaran' => $item->id_pembayaran,
+
+            'id_penghunian' => $item->id_penghunian,
+
+            'nama_penghuni' =>
+                $item->penghunian->penghuni->nama_penghuni ?? '-',
+
+            'no_kamar' =>
+                $item->penghunian->kamar->no_kamar ?? '-',
+
+            // Field tambahan yang diminta.
+            'jenis_tagihan' =>
+                $item->penghunian->skema_sewa ?? '-',
+
+            'jenis_pembayaran' => $item->jenis_pembayaran,
+
+            'tanggal_bayar' => $item->tanggal_bayar
+                ? Carbon::parse($item->tanggal_bayar)->toDateString()
+                : null,
+
+            'periode' => $periode !== '' ? $periode : '-',
+
+            'jumlah_dibayar' => (float) $item->jumlah,
+
+            'metode_pembayaran' => $item->metode_pembayaran,
+
+            'status' => $item->status,
+
+            'alokasi_tagihan' => $alokasi,
+        ];
+    })->values();
 }
 
     /**
@@ -1847,27 +1709,8 @@ if (!empty($validated['periode'])) {
      * Termasuk penghunian lama dan seluruh penghuni kamar.
      */
     
-public function riwayatPerKamar(Request $request, int $id_kamar)
+public function riwayatPerKamar(int $id_kamar)
 {
-    $validated = $this->validateRequest(
-        $request,
-        [
-            'jenis_tagihan' => [
-                'sometimes',
-                'required',
-                Rule::in(['bulanan', 'tahunan']),
-            ],
-        ],
-        [
-            'jenis_tagihan.in' =>
-                'Jenis tagihan hanya boleh bulanan atau tahunan.',
-        ]
-    );
-
-    if ($validated instanceof \Illuminate\Http\JsonResponse) {
-        return $validated;
-    }
-
     // Validasi ID kamar.
     if ($id_kamar < 1) {
         return $this->errorResponse(
@@ -2022,73 +1865,14 @@ public function riwayatPerKamar(Request $request, int $id_kamar)
     ]);
 }
 
-    public function riwayat(Request $request)
-    {
-        $this->normalizeFilterValues($request, [
-            'jenis_tagihan',
-            'periode',
-            'skema_sewa',
-            'lantai',
-]);
-    
-    $validated = $request->validate([
-    'jenis_tagihan' => [
-        'sometimes',
-        'nullable',
-        Rule::in(['bulanan', 'tahunan']),
-    ],
-]);
-    
-
-    $request->validate([
-        'page' => ['sometimes', 'integer', 'min:1'],
-        'per_page' => ['sometimes', 'regex:/^(all|[1-9][0-9]*)$/i'],
-        'tampilkan_semua' => ['sometimes', 'boolean'],
-    ]);
-
+public function riwayat(Request $request)
+{
     $query = $this->riwayatPembayaranQuery($request);
 
-    // Urutkan pembayaran terbaru terlebih dahulu.
-    $query->orderByDesc('tanggal_bayar')
-        ->orderByDesc('id_pembayaran');
-
-    $showAll = $request->boolean('tampilkan_semua')
-        || strtolower((string) $request->input('per_page')) === 'all';
-
-    if ($showAll) {
-        $pembayaran = $query->get();
-        $total = $pembayaran->count();
-
-        $meta = [
-            'current_page' => 1,
-            'per_page' => 'all',
-            'total' => $total,
-            'last_page' => 1,
-            'from' => $total > 0 ? 1 : null,
-            'to' => $total > 0 ? $total : null,
-            'show_all' => true,
-        ];
-    } else {
-        $perPage = min(100, max(1, (int) $request->input('per_page', 10)));
-        $paginator = $query->paginate(
-            $perPage,
-            ['*'],
-            'page',
-            max(1, (int) $request->input('page', 1))
-        );
-
-        $pembayaran = collect($paginator->items());
-
-        $meta = [
-            'current_page' => $paginator->currentPage(),
-            'per_page' => $paginator->perPage(),
-            'total' => $paginator->total(),
-            'last_page' => max(1, $paginator->lastPage()),
-            'from' => $paginator->firstItem(),
-            'to' => $paginator->lastItem(),
-            'show_all' => false,
-        ];
-    }
+    $pembayaran = $query
+        ->orderByDesc('tanggal_bayar')
+        ->orderByDesc('id_pembayaran')
+        ->get();
 
     $data = $this->formatRiwayatPembayaran($pembayaran);
 
@@ -2096,63 +1880,8 @@ public function riwayatPerKamar(Request $request, int $id_kamar)
         'message' => $data->isEmpty()
             ? 'Belum ada pembayaran.'
             : 'Riwayat pembayaran berhasil diambil.',
+
         'data' => $data,
-        'meta' => $meta,
     ]);
 }
-
-    private function formatRiwayatPembayaran(Collection $pembayaran): Collection
-{
-    return $pembayaran->map(function ($item) {
-        $penghunian = $item->penghunian;
-        $penghuni = $penghunian?->penghuni;
-        $kamar = $penghunian?->kamar;
-
-        $alokasi = $item->alokasiTagihan ?? collect();
-
-        $daftarAlokasi = $alokasi->map(function ($itemAlokasi) {
-            $tagihan = $itemAlokasi->tagihan;
-
-            return [
-                'id_tagihan' => $tagihan?->id_tagihan,
-                'periode' => $tagihan?->periode
-                    ? Carbon::parse($tagihan->periode)->toDateString()
-                    : 'Tahunan',
-                'jumlah_dialokasikan' =>
-                    (float) $itemAlokasi->jumlah_dialokasikan,
-            ];
-        })->values();
-
-        $periodeAlokasi = $alokasi
-            ->map(fn ($itemAlokasi) => $itemAlokasi->tagihan?->periode)
-            ->filter()
-            ->map(fn ($periode) => Carbon::parse($periode)->toDateString())
-            ->unique()
-            ->values();
-
-        $periode = $alokasi->count() === 1 && $periodeAlokasi->count() === 1
-            ? $periodeAlokasi->first()
-            : ($item->periode_tagihan
-                ? Carbon::parse($item->periode_tagihan)->toDateString()
-                : null);
-
-        return [
-            'id_pembayaran' => $item->id_pembayaran,
-            'id_penghunian' => $item->id_penghunian,
-            'nama_penghuni' => $penghuni?->nama_penghuni ?? '-',
-            'no_kamar' => $kamar?->no_kamar ?? '-',
-            'lantai' => $kamar?->lantai,
-            'jenis_pembayaran' => $item->jenis_pembayaran,
-            'periode' => $periode,
-            'jumlah_dibayar' => (float) $item->jumlah,
-            'tanggal_bayar' => $item->tanggal_bayar
-                ? Carbon::parse($item->tanggal_bayar)->toDateString()
-                : $item->created_at?->toDateString(),
-            'metode_pembayaran' => $item->metode_pembayaran ?? '-',
-            'status' => $item->status,
-            'alokasi_tagihan' => $daftarAlokasi,
-        ];
-    })->values();
-}
-
 }
